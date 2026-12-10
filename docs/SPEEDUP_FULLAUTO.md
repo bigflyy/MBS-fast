@@ -42,11 +42,13 @@ was shared with other work, so single timings carry a few percent of noise.
 | upstream `mbs_po_gpu_float_ds` | 219 s | 5.1e-6 |
 | this fork `mbs_po_gpu_float_ds` (changes 1) | 114 s | 4.5e-7 |
 | this fork, changes 1+2 | 96 s | 3.0e-7 |
-| this fork, changes 1+2, `--orientation-pipeline` | 73 s | (same answer within 6e-8) |
+| this fork, changes 1+2+3 (branch head) | 81 s | 2.8e-7 |
+| this fork, changes 1+2+3, `--orientation-pipeline` | 74 s | 2.8e-7 |
 
 All runs converged with the same decisions (phi 16, depth 10, no pruning) and the same estimated error
-(combined_error95 0.0454). The upstream and fork double-single runs made identical worker requests. These runs
-predate change 3; this small case spends little time in paired requests.
+(combined_error95 0.0454). Every double-single run made identical worker requests (425 requests, 136544
+orientations), so the rows compare like with like: the branch head is 8.2x faster than the FP64 build and 2.7x
+faster than upstream double-single on this run; with the pipeline 8.9x and 3.0x.
 
 ### Production blocks (single worker requests copied from real runs, replayed)
 
@@ -85,11 +87,11 @@ are within 5e-8 to 8e-6 for both.
 ## Recommendations
 
 - **On GeForce and other consumer cards, run fullauto with `gpu/bin/mbs_po_gpu_float_ds`**, not
-  `mbs_po_gpu_double`: 5.8-6.9x shorter whole runs here, and the answer stays within about 1e-6 of M11 of the FP64
+  `mbs_po_gpu_double`: 8.2x shorter whole runs here (8.9x with the pipeline), and the answer stays within about 1e-6 of M11 of the FP64
   build on every production block tried. Keep FP64 for data-centre cards with full FP64 rate, and for one check of
   any new particle type or a much larger size (`tools/dev/validate_gpu_blocks.sh` shows how).
-- **Pass `--orientation-pipeline` on GPUs.** It overlaps CPU tracing with GPU diffraction (1.3x on the run above,
-  same answer, about 0.5 GB more host memory). fullauto's own kernel calibration only tries it when it forecasts a
+- **Pass `--orientation-pipeline` on GPUs.** It overlaps CPU tracing with GPU diffraction (1.1-1.3x on the runs above,
+  same answer, 0.25-0.5 GB more host memory). fullauto's own kernel calibration only tries it when it forecasts a
   long production phase.
 - A resumed run must use the same binary: the fused kernel reports `vertex-phase-fused` in `--version`, so
   checkpoints of older double-single or reduced builds are not bridged to it.
@@ -97,8 +99,8 @@ are within 5e-8 to 8e-6 for both.
 ## Not done
 
 - The resident GPU tracer (`--po-trace-backend resident`) still runs two passes for paired requests.
-- With the faster kernel, CPU ray tracing is now about as long as GPU diffraction in a whole run (45 s and 41-58 s
-  above). The next gains are there: more tracing threads, the pipeline by default on GPUs, or resident GPU tracing.
+- With the faster kernel, CPU ray tracing is now longer than GPU diffraction in a whole run (37 s and 34 s at the
+  branch head). The next gains are there: more tracing threads, the pipeline by default on GPUs, or resident GPU tracing.
 - Only one GPU model was measured. The relative gains should carry over to other consumer cards; absolute times
   will not.
 
