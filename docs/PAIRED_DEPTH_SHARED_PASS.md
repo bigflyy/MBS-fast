@@ -35,9 +35,36 @@ Same block, 4 threads: diffraction 6.5 s before, 4.3 s after. Both output files 
 1e-15 of M11 (the lower depth sums the same beams in the same order; the upper depth sums the same beams in a
 different order).
 
-## Not done yet
+## CUDA backend
 
-The CUDA paths still run two passes: `HandleOrientationsToLocalGpu` on the complete set and on the lower set, and
-the resident tracer calls `HandleResidentConvexGpu` twice. The same idea applies there: pack the lower and the
-remaining beams of an orientation as two consecutive ranges and let one kernel thread add both, writing the lower
-Mueller matrix after the first range.
+`HandlerPO::TryHandleOrientationsToLocalGpuPaired` (src/cuda/GpuDiffraction.cu) runs one direct CUDA call over the
+upper-depth orientations of a batch and adds two matrices: the upper depth to the usual accumulator and the lower
+depth to a second one.
+
+- Packing: inside every bucket of an orientation (beam4 triangles and quads, beam8, generic beams over 8 vertices)
+  the lower beams come first, in the same vertex-count order as a plain packing of the lower set, then the
+  remaining beams. The beams are selected by index while counting and packing; no `PreparedBeam` is copied.
+  `pairedSplit` holds four split positions per orientation; `beamOffsets4Quad` holds the first lower quad.
+- Kernel: `diffraction_grid_mueller_paired_kernel<Grid3D, Fixed34, HasGeneric>`, one thread per (orientation,
+  direction). It sums the lower ranges of all buckets, adds the Mueller matrix of that partial field to the lower
+  output, adds the remaining ranges to the same field and adds the Mueller matrix of the complete field to the
+  upper output. The per-beam evaluation is the one of the plain kernel for the same packing
+  (`diffraction_grid_mueller_full48_kernel` without generic beams, `diffraction_grid_mueller_mixed8_kernel` with
+  them). The plain kernels are unchanged.
+- Tracer (`processBlock` in src/scattering/TracerPOTotal.cpp): a batch of the upper GPU loop whose orientations
+  all have `lowerSharesUpper` is offered to the paired call; the lower GPU loop then skips those orientations and
+  adds the shared lower sum. With `MBS_GPU_TIMING=1` every shared batch prints
+  `GPU timing paired shared pass ...`; the run prints `Paired depth CUDA diffraction: shared pass
+  orientations=N separate lower pass orientations=M`, and `_phase_timings.tsv` has the same two counts.
+
+The shared pass is used only when all of these hold; otherwise the batch keeps the two plain passes, with the
+plain kernels, and its numbers do not change:
+
+- coherent PO, no no-shadow output, no FFT phi path, no per-orientation diagnostics (analytic facet samples or
+  analytic control), no resident GPU tracing, `MBS_PO_PAIRED_SEPARATE` not set;
+- every orientation of the batch has `lowerSharesUpper`, and every beam fits the CUDA aperture representation;
+- single device, no pack cache token, no analytic packing overlap;
+- the batch would use the split beam4+8 thread-reduction layout (with or without generic beams), not a warp,
+  staged-Mueller, segmented or non-compact kernel.
+
+The resident GPU tracer (`HandleResidentConvexGpu`) still runs two passes.

@@ -376,6 +376,15 @@ public:
     // Once used=true, a failure is fatal: callers must not repeat the batch.
     bool TryHandleOrientationsWithPackingWork(const std::vector<PreparedOrientation>&prepared,
         Arr2D&localM,Arr2D&localM_noshadow,GpuPackingWork&work,bool&used);
+    /// Paired-depth shared pass (docs/PAIRED_DEPTH_SHARED_PASS.md): one CUDA
+    /// kernel over the upper-depth orientations [start, start+count) adds the
+    /// upper Mueller matrix to localM and the matrix of the lower-depth beams
+    /// (nActs <= pairedDepth or isExternal) to localLower. Coherent PO,
+    /// single device, no no-shadow output, no FFT, beam4+8 thread layout only.
+    /// Unsupported batches return true with used=false and leave both
+    /// accumulators intact; the caller then runs the two plain passes.
+    bool TryHandleOrientationsToLocalGpuPaired(const std::vector<PreparedOrientation> &prepared,
+        int start, int count, int pairedDepth, Arr2D &localM, Arr2D &localLower, bool &used);
 #endif
     bool HandleOrientationsToLocalGpuOnDevice(
                                       const std::vector<PreparedOrientation> &prepared,
