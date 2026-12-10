@@ -1,0 +1,39 @@
+#!/bin/bash
+# End-to-end timing of one real --fullauto command on several builds, as one
+# queue job. Every build gets the same command; a build is skipped when the
+# first one did not finish inside the time limit.
+#
+# Usage: e2e_fullauto.sh CASE BUILD:BINARY [BUILD:BINARY...]
+#   CASE - name in the case statement below
+# Environment: MBS_RUN_TIMEOUT seconds per run (default 600), MBS_E2E_THREADS (default 4).
+# Output per run: ~/mbs/runs/e2e_CASE__BUILD__BINARYNAME (see wsl_run.sh).
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+name="${1:?case}"; shift
+threads="${MBS_E2E_THREADS:-4}"
+export MBS_RUN_TIMEOUT="${MBS_RUN_TIMEOUT:-600}"
+export MBSDEV_LOG_ALL=1
+common=(--method po --ri 1.3116 0 --wavelength-um 0.532 --threads "$threads" --close)
+case "$name" in
+  # Small column, everything automatic, loose target: the shortest complete run.
+  col2_e10)  args=(--particle 1 2 1 --fullauto 0.10) ;;
+  col2_e05)  args=(--particle 1 2 1 --fullauto 0.05) ;;
+  # README example at a looser target.
+  col5_e05)  args=(--particle 1 5 2 --fullauto 0.05) ;;
+  # Larger column, backward cone (the GPU use case of the README, scaled down).
+  col20_back_e05) args=(--particle 1 20 10 --fullauto 0.05 --fullauto-theta-range 170 180) ;;
+  *) echo "unknown case $name" >&2; exit 2 ;;
+esac
+first=1
+for pair in "$@"; do
+  build="${pair%%:*}"; binary="${pair#*:}"
+  backend=cpu; case "$binary" in gpu/*) backend=cuda ;; esac
+  tag="e2e_${name}__${build}__$(basename "$binary")"
+  bash "$here/wsl_run.sh" "$build" "$binary" "$tag" "${common[@]}" --backend "$backend" "${args[@]}" | grep RUN_DONE
+  run="$HOME/mbs/runs/$tag"
+  python3 "$here/history_profile.py" "$run/out" 2>/dev/null | head -30
+  if [ "$first" = 1 ] && grep -q "exit=124" "$run/summary.txt"; then
+    echo "FIRST RUN HIT THE TIME LIMIT; skipping the other builds"; exit 3
+  fi
+  first=0
+done
