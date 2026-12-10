@@ -87,8 +87,9 @@ are within 5e-8 to 8e-6 for both.
 ## Recommendations
 
 - **On GeForce and other consumer cards, run fullauto with `gpu/bin/mbs_po_gpu_float_ds`**, not
-  `mbs_po_gpu_double`: 8.2x shorter whole runs here (8.9x with the pipeline), and the answer stays within about 1e-6 of M11 of the FP64
-  build on every production block tried. Keep FP64 for data-centre cards with full FP64 rate, and for one check of
+  `mbs_po_gpu_double`: 8.2x shorter whole runs here (8.9x with the pipeline). The answer stayed within 3e-7 of M11
+  of the FP64 run in the whole runs, and within 4e-7 to 8e-6 on the replayed blocks (the largest at the backward
+  cone of a 100 um column; a built-in droxtal gave 2.1e-6). Keep FP64 for data-centre cards with full FP64 rate, and for one check of
   any new particle type or a much larger size (`tools/dev/validate_gpu_blocks.sh` shows how).
 - **Pass `--orientation-pipeline` on GPUs.** It overlaps CPU tracing with GPU diffraction (1.1-1.3x on the runs above,
   same answer, 0.25-0.5 GB more host memory). fullauto's own kernel calibration only tries it when it forecasts a
