@@ -6721,6 +6721,9 @@ void TracerPOTotal::TraceWeightedOrientations(
                     else
                         localHandler.PrepareBeams(localBeams, weight, chunkPrepared[i]);
                     if(m_pairedDepth&&reusePrepared){auto& lower=block.lower[i];lower.sinZenith=weight;
+                        // Exactly PairedDepthSelect::Lower of the upper beams: the CPU
+                        // diffraction of these beams is shared by both depths below.
+                        lower.lowerSharesUpper=true;
                         for(const auto& beam:chunkPrepared[i].beams)if(beam.nActs<=m_pairedDepth||beam.isExternal)lower.beams.push_back(beam);
                         lower.extinctionOt=localHandler.ComputeForwardExtinctionOt(lower);}
                     block.outputEnergies[i] = localHandler.m_outputEnergy - beforeOutput;
@@ -6910,6 +6913,15 @@ void TracerPOTotal::TraceWeightedOrientations(
             ResidentFacetControl::Accumulate(reflection, shadow,
                 facetReflectionCells, facetShadowCells, prefixReflection, prefixShadow, collectPrefix);
         };
+        // Paired depth on the CPU: one diffraction pass per orientation gives
+        // both depths (docs/PAIRED_DEPTH_SHARED_PASS.md). The upper loop below
+        // collects the lower-depth sum of the orientations whose lower beam
+        // set is a filtered copy of the upper one; the others keep the
+        // separate lower pass. MBS_PO_PAIRED_SEPARATE=1 restores two passes.
+        const bool sharePairedCpu = m_pairedDepth && !block.residentFull
+            && !handlerPO->IsGpuEnabled() && !EnvEnabled("MBS_PO_PAIRED_SEPARATE");
+        std::unique_ptr<Arr2D> sharedLower;
+        if(sharePairedCpu){sharedLower.reset(new Arr2D(nAz+1,nZen+1,4,4));sharedLower->ClearArr();}
         if(block.residentFull){
             if (facetControl) {
                 if (!residentFacetControl)
@@ -7093,12 +7105,42 @@ void TracerPOTotal::TraceWeightedOrientations(
                     tmp2.ClearArr();
                     localJ_ns.push_back(tmp2);
                 }
+                // Lower-depth Mueller sum of this thread's shared orientations.
+                std::unique_ptr<Arr2D> localLower;
+                if(sharePairedCpu){localLower.reset(new Arr2D(nAz+1,nZen+1,4,4));localLower->ClearArr();}
 
                 #pragma omp for schedule(dynamic, 1)
                 for (int i = 0; i < thisChunk; ++i)
                 {
                     if(sampledIncoherent)sampledIncoherent->ClearArr();
-                    if (!chunkPrepared[i].beams.empty())
+                    const bool shareLower = sharePairedCpu && block.lower[i].lowerSharesUpper;
+                    if (chunkPrepared[i].beams.empty())
+                    {
+                    }
+                    else if (shareLower && handlerPO->isCoh)
+                    {
+                        // Field of the lower-depth beams, its Mueller matrix for
+                        // the lower depth, then the remaining beams are added to
+                        // the same field: the upper depth is formed further down
+                        // from the complete field, as in the single-depth case.
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], localM, localJ, nullptr,
+                                                       PairedDepthSelect::Lower, m_pairedDepth);
+                        HandlerPO::AddToMuellerLocal(localJ, chunkPrepared[i].sinZenith, *localLower, nAz, nZen);
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], localM, localJ, nullptr,
+                                                       PairedDepthSelect::Extra, m_pairedDepth);
+                    }
+                    else if (shareLower)
+                    {
+                        // Incoherent sum of per-beam Mueller matrices: the lower
+                        // beams go to the lower sum, the remaining beams to the
+                        // upper sum; the lower sum is added to the upper one
+                        // after the loop.
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], *localLower, localJ, nullptr,
+                                                       PairedDepthSelect::Lower, m_pairedDepth);
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], localM, localJ, nullptr,
+                                                       PairedDepthSelect::Extra, m_pairedDepth);
+                    }
+                    else
                         handlerPO->HandleBeamsToLocal(chunkPrepared[i], sampledIncoherent?*sampledIncoherent:localM, localJ,
                                                        handlerPO->isCoh ? &localJ_ns : nullptr);
                     // C is an intensity-valued orientation function. Sample it
@@ -7161,8 +7203,19 @@ void TracerPOTotal::TraceWeightedOrientations(
                     }
                 }
 
+                // Incoherent shared orientations: the upper sum is the lower
+                // sum plus the remaining beams collected in localM.
+                if(localLower && !handlerPO->isCoh)
+                    for (int p = 0; p < nAz; ++p)
+                        for (int t = 0; t <= nZen; ++t)
+                            localM.insert(p, t, (*localLower)(p, t));
+
                 #pragma omp critical
                 {
+                    if(localLower)
+                        for (int p = 0; p < nAz; ++p)
+                            for (int t = 0; t <= nZen; ++t)
+                                sharedLower->insert(p, t, (*localLower)(p, t));
                     if(facetControl)
                         for(size_t cell=0;cell<facetReflectionCells.size();++cell)
                         {facetReflectionCells[cell]+=localFacetRef[cell];facetShadowCells[cell]+=localFacetShadow[cell];
@@ -7198,11 +7251,15 @@ void TracerPOTotal::TraceWeightedOrientations(
                     Arr2D local(nAz+1,nZen+1,4,4);local.ClearArr();std::vector<Arr2DC> fields;
                     Arr2DC field(nAz+1,nZen+1,2,2);field.ClearArr();fields.push_back(field);
                     #pragma omp for schedule(dynamic,1)
-                    for(int i=0;i<thisChunk;++i){handlerPO->HandleBeamsToLocal(block.lower[i],local,fields,nullptr);
+                    for(int i=0;i<thisChunk;++i){
+                        // Already in sharedLower from the upper loop.
+                        if(sharedLower&&block.lower[i].lowerSharesUpper)continue;
+                        handlerPO->HandleBeamsToLocal(block.lower[i],local,fields,nullptr);
                         HandlerPO::AddToMuellerLocal(fields,block.lower[i].sinZenith,local,nAz,nZen);fields[0].ClearArr();}
                     #pragma omp critical
                     {for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)lower.insert(p,t,local(p,t));}
                 }
+                if(sharedLower)for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)lower.insert(p,t,(*sharedLower)(p,t));
             }
             for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t){pairedMatrices->insert(p,t,lower(p,t));
                 if(collectPrefix)prefixLowerMatrices->insert(p,t,lower(p,t));}

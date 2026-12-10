@@ -270,7 +270,17 @@ struct PreparedOrientation
     std::vector<PreparedBeam> beams;
     double sinZenith;  // weight for this orientation
     double extinctionOt = 0.0;
+    // Set on the lower orientation of a paired-depth request when its beams
+    // are exactly the upper orientation's beams with nActs <= paired depth or
+    // isExternal, in the same order (PairedDepthSelect::Lower of the upper
+    // set). The diffraction of those beams can then be shared by both depths.
+    bool lowerSharesUpper = false;
 };
+
+/// Which beams of a prepared orientation HandleBeamsToLocal processes.
+/// Lower and Extra split the set at a paired reflection depth: Lower keeps
+/// beams with nActs <= depth and the external (shadow) beam, Extra the rest.
+enum class PairedDepthSelect { All, Lower, Extra };
 
 #ifdef USE_CUDA
 // Same-thread hooks surround only the existing pure CPU packing loop. CUDA
@@ -339,10 +349,15 @@ public:
     /// Process prepared beams into a LOCAL Mueller accumulator.
     /// Thread-safe: reads only from handler's immutable data (sphere, wave constants)
     /// and writes only to the provided localM.
+    /// With select != All only the chosen part of the beams is processed and
+    /// accumulated; the caller combines the parts (fields add up coherently,
+    /// per-beam Mueller sums add up incoherently).
     void HandleBeamsToLocal(const PreparedOrientation &prepared,
                             Arr2D &localM,
                             std::vector<Arr2DC> &localJ,
-                            std::vector<Arr2DC> *localJ_noshadow = nullptr);
+                            std::vector<Arr2DC> *localJ_noshadow = nullptr,
+                            PairedDepthSelect select = PairedDepthSelect::All,
+                            int pairedDepth = 0);
     bool HandleBeamsToLocalGpu(const PreparedOrientation &prepared,
                                Arr2D &localM,
                                Arr2D &localM_noshadow);

@@ -2830,7 +2830,9 @@ void HandlerPO::DiffractAtThetas(const PreparedOrientation &prepared,
 void HandlerPO::HandleBeamsToLocal(const PreparedOrientation &prepared,
                                     Arr2D &localM,
                                     std::vector<Arr2DC> &localJ,
-                                    std::vector<Arr2DC> *localJ_noshadow)
+                                    std::vector<Arr2DC> *localJ_noshadow,
+                                    PairedDepthSelect select,
+                                    int pairedDepth)
 {
     if (!ComputeNoShadow())
         localJ_noshadow = nullptr;
@@ -2909,6 +2911,13 @@ void HandlerPO::HandleBeamsToLocal(const PreparedOrientation &prepared,
 
     for (const PreparedBeam &pb : prepared.beams)
     {
+        if (select != PairedDepthSelect::All)
+        {
+            // Same rule as the tracer uses to build the lower-depth set.
+            const bool lowerBeam = pb.nActs <= pairedDepth || pb.isExternal;
+            if (lowerBeam != (select == PairedDepthSelect::Lower))
+                continue;
+        }
         const PreparedEdgeData &edgeData = pb.edgeData;
         double bdx = pb.bdx, bdy = pb.bdy, bdz = pb.bdz;
         double horAx = pb.horAx, horAy = pb.horAy, horAz = pb.horAz;
