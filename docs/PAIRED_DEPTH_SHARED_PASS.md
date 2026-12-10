@@ -68,3 +68,19 @@ plain kernels, and its numbers do not change:
   staged-Mueller, segmented or non-compact kernel.
 
 The resident GPU tracer (`HandleResidentConvexGpu`) still runs two passes.
+
+Measured on the local RTX 4070 Laptop GPU (tools/dev/c4_cycle.sh, sum of the `kernels=` timing lines, same binary
+with and without `MBS_PO_PAIRED_SEPARATE=1`):
+
+| Block | Binary | Orientations | Two passes | Shared pass |
+|---|---|---|---|---|
+| col107_bal (depths 18/16) | FP64 | 256 | 8931 ms | 4528 ms |
+| plate40_gpu (depths 14/12) | FP64 | 512 | 23647 ms | 14131 ms |
+| col107_bal | FP64 | 64 | 2149 ms | 1082 ms |
+| plate40_gpu | FP64 | 64 | 2971 ms | 1792 ms |
+| col107_bal | float_ds | 64 | 200 ms | 132 ms |
+| plate40_gpu | float_ds | 64 | 209 ms | 161 ms |
+
+FP64: both output files of both blocks agree with the frozen FP64 baseline binary within 6.5e-16 of M11 (the
+baseline itself repeats only to about 3e-16, because the kernels add orientations with atomics). float_ds: the
+difference from the FP64 baseline is the same with and without the shared pass (3.0e-6 and 8.6e-7 of M11).
