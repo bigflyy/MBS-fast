@@ -1099,7 +1099,10 @@ struct Engine {
                 ||event=="worker_dispatch_summary"||event=="prefix_assembly_profile"||event=="work_queue_lookahead"
                 ||(event=="parameter_snapshot"&&(payload.find("orientation_progress.json")!=std::string::npos
                     ||payload.find("execution_progress.json")!=std::string::npos));
-            if(noisy){const auto previous=memoryLogTimes.find(event);const double now=Seconds();
+            // MBSDEV_LOG_ALL=1 keeps every event for profiling; it changes no decision.
+            // The name deliberately lacks the MBS_ prefix, so it stays out of run signatures.
+            static const bool logAll=[]{const char* v=getenv("MBSDEV_LOG_ALL");return v&&std::string(v)=="1";}();
+            if(noisy&&!logAll){const auto previous=memoryLogTimes.find(event);const double now=Seconds();
                 if(previous!=memoryLogTimes.end()&&now-previous->second<10)return;memoryLogTimes[event]=now;}
         }
         if(!journal.is_open()){
