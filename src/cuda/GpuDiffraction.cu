@@ -4499,16 +4499,18 @@ bool HandlerPO::HandleBeamsToLocalGpu(const PreparedOrientation &prepared,
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            GpuReal theta = (GpuReal)gpu_theta(m_sphere, t);
-            hSinTheta[t] = sin(theta);
-            hCosTheta[t] = cos(theta);
+            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
+            const double theta = gpu_theta(m_sphere, t);
+            hSinTheta[t] = (GpuReal)sin(theta);
+            hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            GpuReal phi = p * m_sphere.azinuthStep;
-            hSinPhi[p] = sin(phi);
-            hCosPhi[p] = cos(phi);
+            const double phi = p * m_sphere.azinuthStep;
+            hSinPhi[p] = (GpuReal)sin(phi);
+            hCosPhi[p] = (GpuReal)cos(phi);
         }
         std::vector<GpuReal> hVf(gridCount * 3);
         for (int p = 0; p < nAz; ++p)
@@ -5773,16 +5775,18 @@ bool HandlerPO::HandleOrientationsToLocalGpuMultiK(const std::vector<PreparedOri
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            GpuReal theta = (GpuReal)gpu_theta(m_sphere, t);
-            hSinTheta[t] = sin(theta);
-            hCosTheta[t] = cos(theta);
+            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
+            const double theta = gpu_theta(m_sphere, t);
+            hSinTheta[t] = (GpuReal)sin(theta);
+            hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            GpuReal phi = p * m_sphere.azinuthStep;
-            hSinPhi[p] = sin(phi);
-            hCosPhi[p] = cos(phi);
+            const double phi = p * m_sphere.azinuthStep;
+            hSinPhi[p] = (GpuReal)sin(phi);
+            hCosPhi[p] = (GpuReal)cos(phi);
         }
         std::vector<GpuReal> hVf((size_t)gridCount * 3);
         for (int p = 0; p < nAz; ++p)
@@ -6524,16 +6528,18 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            GpuReal theta = (GpuReal)gpu_theta(m_sphere, t);
-            hSinTheta[t] = sin(theta);
-            hCosTheta[t] = cos(theta);
+            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
+            const double theta = gpu_theta(m_sphere, t);
+            hSinTheta[t] = (GpuReal)sin(theta);
+            hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            GpuReal phi = p * m_sphere.azinuthStep;
-            hSinPhi[p] = sin(phi);
-            hCosPhi[p] = cos(phi);
+            const double phi = p * m_sphere.azinuthStep;
+            hSinPhi[p] = (GpuReal)sin(phi);
+            hCosPhi[p] = (GpuReal)cos(phi);
         }
         std::vector<GpuReal> hVf(gridCount * 3);
         for (int p = 0; p < nAz; ++p)
@@ -7415,9 +7421,9 @@ bool HandlerPO::DiffractThetasGpu(const std::vector<PreparedOrientation> &prepar
     std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
     for (int p = 0; p < nAz; ++p)
     {
-        GpuReal phi = p * m_sphere.azinuthStep;
-        hSinPhi[p] = sin(phi);
-        hCosPhi[p] = cos(phi);
+        const double phi = p * m_sphere.azinuthStep;
+        hSinPhi[p] = (GpuReal)sin(phi);
+        hCosPhi[p] = (GpuReal)cos(phi);
     }
 
     const int gridCount = nAz * nPoints;

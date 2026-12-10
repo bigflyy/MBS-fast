@@ -28,8 +28,9 @@ first=1
 for pair in "$@"; do
   build="${pair%%:*}"; binary="${pair#*:}"
   backend=cpu; case "$binary" in gpu/*) backend=cuda ;; esac
-  tag="e2e_${name}__${build}__$(basename "$binary")"
-  bash "$here/wsl_run.sh" "$build" "$binary" "$tag" "${common[@]}" --backend "$backend" "${args[@]}" | grep RUN_DONE
+  tag="e2e_${name}__${build}__$(basename "$binary")${MBS_E2E_TAG:+__$MBS_E2E_TAG}"
+  # MBS_E2E_EXTRA: extra program arguments for every build (for example --orientation-pipeline).
+  bash "$here/wsl_run.sh" "$build" "$binary" "$tag" "${common[@]}" --backend "$backend" "${args[@]}" ${MBS_E2E_EXTRA:-} | grep RUN_DONE
   run="$HOME/mbs/runs/$tag"
   python3 "$here/history_profile.py" "$run/out" 2>/dev/null | head -30
   if [ "$first" = 1 ] && grep -q "exit=124" "$run/summary.txt"; then
