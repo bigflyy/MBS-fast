@@ -6298,6 +6298,9 @@ void TracerPOTotal::TraceWeightedOrientations(
     const bool profileOrientation = m_profilePhases || EnvEnabled("MBS_ORIENTATION_TIMING");
     double controlSeconds=0.0,diffractionSeconds=0.0,residentTraceKernelSeconds=0.0;
     double pairedLowerDiffractionSeconds=0.0,memoryAccountingSeconds=0.0,progressReportSeconds=0.0;
+    // CUDA paired depth: orientations whose lower depth came from the shared
+    // pass and orientations that needed the separate lower pass.
+    long long pairedSharedOrientations=0,pairedSeparateOrientations=0;
     double consumerReleaseSeconds=0.0,producerReleaseSeconds=0.0,retireWaitSeconds=0.0;
     double analyticPackOverlapSeconds=0.0;size_t analyticPackOverlapChunks=0;
     double preparedWaitSeconds=0.0,producerWaitSeconds=0.0;
@@ -6922,6 +6925,22 @@ void TracerPOTotal::TraceWeightedOrientations(
             && !handlerPO->IsGpuEnabled() && !EnvEnabled("MBS_PO_PAIRED_SEPARATE");
         std::unique_ptr<Arr2D> sharedLower;
         if(sharePairedCpu){sharedLower.reset(new Arr2D(nAz+1,nZen+1,4,4));sharedLower->ClearArr();}
+        // The same on CUDA: a batch of the upper GPU loop whose orientations
+        // all have lowerSharesUpper is offered to the paired kernel, which
+        // adds the lower-depth sum to sharedLowerGpu; sharedGpu marks those
+        // orientations and the lower GPU loop skips them. Batches the kernel
+        // declines, diagnostics, FFT, no-shadow output and incoherent PO keep
+        // the two plain passes.
+        std::unique_ptr<Arr2D> sharedLowerGpu;
+        std::vector<char> sharedGpu;
+#ifdef USE_CUDA
+        if(m_pairedDepth && !block.residentFull && !block.residentLower && handlerPO->IsGpuEnabled() && handlerPO->isCoh
+            && !computeNoShadow && !handlerPO->IsFftEnabled() && !m_analyticFacetSamples && !analyticControl
+            && !EnvEnabled("MBS_PO_PAIRED_SEPARATE")){
+            sharedLowerGpu.reset(new Arr2D(nAz+1,nZen+1,4,4));sharedLowerGpu->ClearArr();
+            sharedGpu.assign(thisChunk,0);
+        }
+#endif
         if(block.residentFull){
             if (facetControl) {
                 if (!residentFacetControl)
@@ -7035,7 +7054,20 @@ void TracerPOTotal::TraceWeightedOrientations(
                     }
                 }
                 int gpuEnd = std::min(gpuStart + gpuBatchSize, thisChunk);
-                bool ok = handlerPO->IsFftEnabled()
+                bool ok = true, pairedUsed = false;
+#ifdef USE_CUDA
+                if(sharedLowerGpu){
+                    bool shareable=true;
+                    for(int i=gpuStart;i<gpuEnd&&shareable;++i)shareable=block.lower[i].lowerSharesUpper;
+                    if(shareable){
+                        ok=handlerPO->TryHandleOrientationsToLocalGpuPaired(chunkPrepared,gpuStart,gpuEnd-gpuStart,
+                            m_pairedDepth,localM,*sharedLowerGpu,pairedUsed);
+                        if(pairedUsed)for(int i=gpuStart;i<gpuEnd;++i)sharedGpu[i]=1;
+                    }
+                }
+#endif
+                if (ok && !pairedUsed)
+                    ok = handlerPO->IsFftEnabled()
                     ? handlerPO->HandleOrientationsToLocalGpuFftPhi(
                         chunkPrepared, gpuStart, gpuEnd - gpuStart,
                         localM, localM_ns)
@@ -7239,10 +7271,23 @@ void TracerPOTotal::TraceWeightedOrientations(
             Arr2D lower(nAz+1,nZen+1,4,4),dummy(nAz+1,nZen+1,4,4);lower.ClearArr();dummy.ClearArr();
             if(handlerPO->IsGpuEnabled()){
                 const auto lowerStarted=std::chrono::steady_clock::now();
-                for(int start=0;start<thisChunk;){const int count=handlerPO->SelectGpuOrientationBatchSize(block.lower,start,thisChunk-start);
-                    if(!handlerPO->HandleOrientationsToLocalGpu(block.lower,start,count,lower,dummy))throw std::runtime_error("paired-depth GPU diffraction failed");
-                    start+=count;
-                    }
+                // Orientations already in sharedLowerGpu are skipped: the
+                // remaining ones are processed in runs of consecutive
+                // orientations, batched as before (one run of the whole
+                // chunk when nothing was shared).
+                int separate=0;
+                for(int run=0;run<thisChunk;){
+                    if(!sharedGpu.empty()&&sharedGpu[run]){++run;continue;}
+                    int runEnd=run;while(runEnd<thisChunk&&(sharedGpu.empty()||!sharedGpu[runEnd]))++runEnd;
+                    separate+=runEnd-run;
+                    for(int start=run;start<runEnd;){const int count=handlerPO->SelectGpuOrientationBatchSize(block.lower,start,runEnd-start);
+                        if(!handlerPO->HandleOrientationsToLocalGpu(block.lower,start,count,lower,dummy))throw std::runtime_error("paired-depth GPU diffraction failed");
+                        start+=count;
+                        }
+                    run=runEnd;
+                }
+                if(sharedLowerGpu)for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)lower.insert(p,t,(*sharedLowerGpu)(p,t));
+                pairedSeparateOrientations+=separate;pairedSharedOrientations+=thisChunk-separate;
                 const double lowerSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-lowerStarted).count();
                 pairedLowerDiffractionSeconds+=lowerSeconds;diffractionSeconds+=lowerSeconds;
             }else{
@@ -7766,6 +7811,10 @@ void TracerPOTotal::TraceWeightedOrientations(
                   << (handlerPO->IsGpuEnabled() ? "CUDA" : "OpenMP")
                   << "): " << phase2_total << " s" << std::endl;
         std::cout << "Total: " << phase1_total + phase2_total << " s" << std::endl;
+        if (m_pairedDepth && handlerPO->IsGpuEnabled())
+            std::cout << "Paired depth CUDA diffraction: shared pass orientations="
+                      << pairedSharedOrientations << " separate lower pass orientations="
+                      << pairedSeparateOrientations << std::endl;
         if (profileOrientation)
         {
             const double accounted = rotationCpuSeconds + traceCpuSeconds
@@ -7790,6 +7839,8 @@ void TracerPOTotal::TraceWeightedOrientations(
                 << "gpu_diffraction_including_packing\t" << diffractionSeconds << "\tstage_wall_sum\n"
                 << "gpu_diffraction_profile_version\t2\tversion\n"
                 << "gpu_paired_lower_diffraction_including_packing\t" << pairedLowerDiffractionSeconds << "\twall_subset_of_gpu_diffraction\n"
+                << "gpu_paired_shared_orientations\t" << pairedSharedOrientations << "\tcount\n"
+                << "gpu_paired_separate_orientations\t" << pairedSeparateOrientations << "\tcount\n"
                 << "gpu_resident_trace_kernel\t" << residentTraceKernelSeconds << "\tdevice_elapsed_subset_of_trace_prepare\n"
                 << "analytic_controls\t" << controlSeconds << "\tstage_wall_sum\n"
                 << "analytic_pack_overlap\t" << analyticPackOverlapSeconds << "\tshared_wall_subset_of_analytic_and_gpu_diffraction\n"

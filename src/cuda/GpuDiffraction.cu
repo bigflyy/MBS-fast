@@ -303,6 +303,13 @@ struct GpuWorkspace
     std::vector<int> hBeamOffsets8;
     std::vector<GpuReal> hM;
     std::vector<GpuReal> hMNoShadow;
+    // Paired-depth shared pass: split positions of the lower and the extra
+    // beam ranges (four per orientation) and the lower-depth Mueller sum.
+    int *pairedSplit = nullptr;
+    GpuReal *mPairedLower = nullptr;
+    size_t pairedSplitCap = 0, mPairedLowerCap = 0;
+    std::vector<int> hPairedSplit;
+    std::vector<GpuReal> hMPairedLower;
     unsigned long long packedCacheToken = 0;
     int packedStart = 0;
     int packedOrientCount = 0;
@@ -351,6 +358,8 @@ struct GpuWorkspace
         cudaFree(m);
         cudaFree(mNoShadow);
         cudaFree(mOrient);
+        cudaFree(pairedSplit);
+        cudaFree(mPairedLower);
         cudaFree(fftLow);
         cudaFree(fftFull);
         if (fftPlanLow)
@@ -371,6 +380,25 @@ struct PackingWorkState
     PackingWorkState(GpuPackingWork&w,int first,int n):work(&w),start(first),count(n){}
 };
 static thread_local PackingWorkState*g_gpuPackingWork=nullptr;
+// Set by TryHandleOrientationsToLocalGpuPaired for one direct call: the batch
+// is packed with the lower-depth beams first in every bucket and one kernel
+// writes both depths. used stays false when the call declined the batch
+// before touching any accumulator or the pack cache.
+struct PairedPassState
+{
+    int depth;
+    Arr2D *lower;
+    bool used = false;
+    size_t lowerBeams = 0;
+    PairedPassState(int pairedDepth, Arr2D &lowerMatrix) : depth(pairedDepth), lower(&lowerMatrix) {}
+};
+static thread_local PairedPassState *g_gpuPaired = nullptr;
+
+static inline bool paired_lower_beam(const PreparedBeam &pb, int depth)
+{
+    // Same rule as the tracer uses to build the lower-depth set.
+    return pb.nActs <= depth || pb.isExternal;
+}
 
 static inline double prepared_absorption_factor(const PreparedBeam &pb,
                                                 double scale,
@@ -4029,6 +4057,220 @@ __global__ void sum_beam_segments_kernel(const GpuReal* partial, const GpuReal* 
                              weights[i/directions]*(GpuReal)0.25, matrix+16*(i%directions));
 }
 
+// Paired-depth shared pass (docs/PAIRED_DEPTH_SHARED_PASS.md).
+// Adds the beams of one range of every bucket to the field of one
+// (orientation, direction). Beam4: [first4, quad4) triangles and
+// [quad4, end4) quads with Fixed34, else [first4, end4) of any size up to 4.
+// The per-beam evaluation is the one of the non-paired kernel for the same
+// packing: diffraction_grid_mueller_full48_kernel without generic beams,
+// diffraction_grid_mueller_mixed8_kernel with them.
+template <bool Fixed34, bool HasGeneric>
+__device__ inline void accumulate_paired_range_gpu(
+    const GpuBeam4 *__restrict__ beams4, int first4, int quad4, int end4,
+    const GpuBeam8 *__restrict__ beams8, int first8, int end8,
+    const GpuBeam *__restrict__ beams, int firstLarge, int endLarge,
+    GpuReal cp, GpuReal sp, GpuReal sin_t, GpuReal cos_t,
+    GpuReal dx, GpuReal dy, GpuReal dz,
+    GpuReal vfx, GpuReal vfy, GpuReal vfz,
+    GpuReal vtx, GpuReal vty, GpuReal vtz,
+    GpuReal waveIndex, GpuReal wi2, GpuReal eps1, GpuReal eps2,
+    GpuReal complWaveR, GpuReal complWaveI,
+    GpuReal invComplWaveR, GpuReal invComplWaveI,
+    int legacySign,
+    GpuReal &j00r, GpuReal &j00i,
+    GpuReal &j01r, GpuReal &j01i,
+    GpuReal &j10r, GpuReal &j10i,
+    GpuReal &j11r, GpuReal &j11i)
+{
+    if (Fixed34)
+    {
+        for (int bi = first4; bi < quad4; ++bi)
+            accumulate_compact_beam_jones_gpu<GpuBeam4, 4, 3>(
+                beams4[bi], cp, sp, sin_t, cos_t, dx, dy, dz,
+                vfx, vfy, vfz, vtx, vty, vtz,
+                waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+                invComplWaveR, invComplWaveI, legacySign,
+                j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i);
+        for (int bi = quad4; bi < end4; ++bi)
+            accumulate_compact_beam_jones_gpu<GpuBeam4, 4, 4>(
+                beams4[bi], cp, sp, sin_t, cos_t, dx, dy, dz,
+                vfx, vfy, vfz, vtx, vty, vtz,
+                waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+                invComplWaveR, invComplWaveI, legacySign,
+                j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i);
+    }
+    else
+    {
+        for (int bi = first4; bi < end4; ++bi)
+            accumulate_compact_beam_jones_gpu<GpuBeam4, 4>(
+                beams4[bi], cp, sp, sin_t, cos_t, dx, dy, dz,
+                vfx, vfy, vfz, vtx, vty, vtz,
+                waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+                invComplWaveR, invComplWaveI, legacySign,
+                j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i);
+    }
+
+    if (!HasGeneric)
+    {
+        for (int bi = first8; bi < end8; ++bi)
+            accumulate_compact_beam_jones_gpu<GpuBeam8, 8>(
+                beams8[bi], cp, sp, sin_t, cos_t, dx, dy, dz,
+                vfx, vfy, vfz, vtx, vty, vtz,
+                waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+                invComplWaveR, invComplWaveI, legacySign,
+                j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i);
+        return;
+    }
+
+    for (int bi = first8; bi < end8; ++bi)
+    {
+        GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
+        const GpuBeam8 &b = beams8[bi];
+        if (!compute_beam_jones_context_gpu8_auto(
+                b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
+                vtx, vty, vtz,
+                waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+                invComplWaveR, invComplWaveI, legacySign, 1,
+                d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i))
+            continue;
+
+        j00r += d00r; j00i += d00i;
+        j01r += d01r; j01i += d01i;
+        j10r += d10r; j10i += d10i;
+        j11r += d11r; j11i += d11i;
+    }
+
+    for (int bi = firstLarge; bi < endLarge; ++bi)
+    {
+        GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
+        const GpuBeam &b = beams[bi];
+        if (!compute_beam_jones_context_gpu(
+                b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
+                vtx, vty, vtz,
+                waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+                invComplWaveR, invComplWaveI, legacySign, 1,
+                d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i))
+            continue;
+
+        j00r += d00r; j00i += d00i;
+        j01r += d01r; j01i += d01i;
+        j10r += d10r; j10i += d10i;
+        j11r += d11r; j11i += d11i;
+    }
+}
+
+// One thread per (orientation, direction), as the thread-reduction kernels
+// above. Inside every bucket the orientation's lower-depth beams come first
+// and the remaining ("extra") beams after them. pairedSplit holds four
+// positions per orientation: the end of the lower beam4 range, the first extra
+// quad (Fixed34 only), the end of the lower beam8 range and the end of the
+// lower generic range (HasGeneric only); beamOffsets4Quad holds the first
+// lower quad. The Mueller matrix of the field after the lower ranges goes to
+// mLower, the one of the complete field to mFull.
+template <bool Grid3D, bool Fixed34, bool HasGeneric>
+__global__ void diffraction_grid_mueller_paired_kernel(const GpuBeam4 *__restrict__ beams4,
+                                                       const int *__restrict__ beamOffsets4,
+                                                       const int *__restrict__ beamOffsets4Quad,
+                                                       const GpuBeam8 *__restrict__ beams8,
+                                                       const int *__restrict__ beamOffsets8,
+                                                       const GpuBeam *__restrict__ beams,
+                                                       const int *__restrict__ beamOffsets,
+                                                       const int *__restrict__ pairedSplit,
+                                                       const GpuReal *__restrict__ sinTheta,
+                                                       const GpuReal *__restrict__ cosTheta,
+                                                       const GpuReal *__restrict__ sinPhi,
+                                                       const GpuReal *__restrict__ cosPhi,
+                                                       const GpuReal *__restrict__ vf,
+                                                       const GpuReal *__restrict__ weights,
+                                                       int nAz, int nZen,
+                                                       int nOrient,
+                                                       GpuReal waveIndex,
+                                                       GpuReal wi2,
+                                                       GpuReal eps1,
+                                                       GpuReal eps2,
+                                                       GpuReal complWaveR,
+                                                       GpuReal complWaveI,
+                                                       GpuReal invComplWaveR,
+                                                       GpuReal invComplWaveI,
+                                                       int legacySign,
+                                                       GpuReal *__restrict__ mFull,
+                                                       GpuReal *__restrict__ mLower)
+{
+    const int gridCount = nAz * (nZen + 1);
+    int orient, grid, p, t;
+    if (Grid3D)
+    {
+        orient = (int)blockIdx.z;
+        p = (int)blockIdx.y * (int)blockDim.y + (int)threadIdx.y;
+        t = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+        if (orient >= nOrient || p >= nAz || t > nZen) return;
+        grid = p * (nZen + 1) + t;
+    }
+    else
+    {
+        const long long total = (long long)nOrient * gridCount;
+        const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= total) return;
+        orient = (int)(idx / gridCount);
+        grid = (int)(idx - (long long)orient * gridCount);
+        p = grid / (nZen + 1);
+        t = grid - p * (nZen + 1);
+    }
+    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
+    const GpuReal dx = sin_t * cp;
+    const GpuReal dy = sin_t * sp;
+    const GpuReal dz = -cos_t;
+    const GpuReal vfx = vf[(grid * 3) + 0];
+    const GpuReal vfy = vf[(grid * 3) + 1];
+    const GpuReal vfz = vf[(grid * 3) + 2];
+    GpuReal vtx, vty, vtz;
+    transverse_basis_gpu(vfx, vfy, vfz, dx, dy, dz, vtx, vty, vtz);
+
+    GpuReal j00r = 0.0, j00i = 0.0;
+    GpuReal j01r = 0.0, j01i = 0.0;
+    GpuReal j10r = 0.0, j10i = 0.0;
+    GpuReal j11r = 0.0, j11i = 0.0;
+
+    const int *split = pairedSplit + 4 * orient;
+    const int begin4 = beamOffsets4[orient];
+    const int end4 = beamOffsets4[orient + 1];
+    const int lowerEnd4 = split[0];
+    const int lowerQuad = Fixed34 ? beamOffsets4Quad[orient] : lowerEnd4;
+    const int extraQuad = Fixed34 ? split[1] : end4;
+    const int begin8 = beamOffsets8[orient];
+    const int end8 = beamOffsets8[orient + 1];
+    const int lowerEnd8 = split[2];
+    const int beginLarge = HasGeneric ? beamOffsets[orient] : 0;
+    const int endLarge = HasGeneric ? beamOffsets[orient + 1] : 0;
+    const int lowerEndLarge = HasGeneric ? split[3] : 0;
+    const GpuReal weight = weights[orient] * (GpuReal)0.25;
+
+    accumulate_paired_range_gpu<Fixed34, HasGeneric>(
+        beams4, begin4, lowerQuad, lowerEnd4,
+        beams8, begin8, lowerEnd8,
+        beams, beginLarge, lowerEndLarge,
+        cp, sp, sin_t, cos_t, dx, dy, dz,
+        vfx, vfy, vfz, vtx, vty, vtz,
+        waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+        invComplWaveR, invComplWaveI, legacySign,
+        j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i);
+    mueller_accum_from_jones(j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i,
+                             weight, &mLower[grid * 16]);
+
+    accumulate_paired_range_gpu<Fixed34, HasGeneric>(
+        beams4, lowerEnd4, extraQuad, end4,
+        beams8, lowerEnd8, end8,
+        beams, lowerEndLarge, endLarge,
+        cp, sp, sin_t, cos_t, dx, dy, dz,
+        vfx, vfy, vfz, vtx, vty, vtz,
+        waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
+        invComplWaveR, invComplWaveI, legacySign,
+        j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i);
+    mueller_accum_from_jones(j00r, j00i, j01r, j01i, j10r, j10i, j11r, j11i,
+                             weight, &mFull[grid * 16]);
+}
+
 template <bool Grid3D>
 __global__ void diffraction_grid_mueller_mixed8_warp_kernel(
                                                        const GpuBeam8 *__restrict__ beams8,
@@ -5117,6 +5359,39 @@ bool HandlerPO::TryHandleOrientationsWithPackingWork(const std::vector<PreparedO
     return ok;
 }
 
+bool HandlerPO::TryHandleOrientationsToLocalGpuPaired(const std::vector<PreparedOrientation> &prepared,
+                                                      int start, int count, int pairedDepth,
+                                                      Arr2D &localM, Arr2D &localLower, bool &used)
+{
+    used = false;
+    if (start < 0 || count <= 0 || start > (int)prepared.size() - count || pairedDepth <= 0)
+        return true;
+    // Only the plain single-device direct call: no packing hook, no pack
+    // cache, no FFT, no multi-device split, no no-shadow output.
+    if (!isCoh || g_gpuPaired || g_gpuPackingWork || g_gpuMultiWorker || g_gpuFftLowDirect
+        || g_gpuPackCacheToken != 0 || ComputeNoShadow() || IsFftEnabled()
+        || m_sphere.nAzimuth <= 0 || m_sphere.nZenith < 0
+        || gpu_multi_device_count(count) != 1)
+        return true;
+    // An orientation with a beam outside the CUDA aperture representation is
+    // evaluated on the CPU by the plain call; keep such batches on two passes.
+    for (int i = start; i < start + count; ++i)
+        for (const PreparedBeam &beam : prepared[i].beams)
+            if (!beam.edgeData.valid || beam.edgeData.nVertices <= 0 || beam.edgeData.nVertices > 32)
+                return true;
+    PairedPassState state(pairedDepth, localLower);
+    struct Guard
+    {
+        PairedPassState *previous;
+        explicit Guard(PairedPassState &s) : previous(g_gpuPaired) { g_gpuPaired = &s; }
+        ~Guard() { g_gpuPaired = previous; }
+    } guard(state);
+    Arr2D unusedNoShadow(0, 0, 0, 0);
+    const bool ok = HandleOrientationsToLocalGpu(prepared, start, count, localM, unusedNoShadow);
+    used = state.used;
+    return ok;
+}
+
 bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientation> &prepared,
                                              Arr2D &localM,
                                              Arr2D &localM_noshadow)
@@ -5931,6 +6206,11 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             std::fprintf(stderr, "GPU direct failed at %s\n", where);
         return false;
     };
+    // Paired-depth request of TryHandleOrientationsToLocalGpuPaired, consumed
+    // by this call only: nested calls (CPU aperture fallback) are plain ones.
+    // While paired->used is false, nothing has been accumulated.
+    PairedPassState *const paired = g_gpuPaired;
+    g_gpuPaired = nullptr;
     if (start < 0 || count < 0 || start > (int)prepared.size())
         return failDirect("bad-range");
     const int nOrient = std::min(count, (int)prepared.size() - start);
@@ -5941,7 +6221,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         return true;
     const bool computeNoShadow = ComputeNoShadow();
 
-    if (!g_gpuMultiWorker && !g_gpuFftLowDirect)
+    if (!paired && !g_gpuMultiWorker && !g_gpuFftLowDirect)
     {
         const int nDevices = gpu_multi_device_count(nOrient);
         if (nDevices > 1)
@@ -6032,7 +6312,10 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     }
 
     GpuWorkspace &ws = g_gpuWorkspace;
-    const bool reusePacked = g_gpuPackCacheToken != 0
+    // A paired packing is never cached and never reused as a plain one: the
+    // paired entry point requires g_gpuPackCacheToken == 0, and the cache
+    // below is only marked valid for a nonzero token.
+    const bool reusePacked = !paired && g_gpuPackCacheToken != 0
         && ws.packedCacheValid
         && ws.packedCacheToken == g_gpuPackCacheToken
         && ws.packedStart == start
@@ -6057,6 +6340,9 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     bool compactAllAtLeast3 = reusePacked
         ? ws.packedCompactAllAtLeast3 : true;
     int maxBeamVertices = reusePacked ? ws.packedMaxBeamVertices : 0;
+    // Paired pass: the same counts restricted to the lower-depth beams; slot 0
+    // of each orientation counts its lower generic (more than 8 vertices) beams.
+    std::vector<int> pairedLowerCounts(paired ? (size_t)nOrient * 9 : 0, 0);
     if (!reusePacked)
     {
         for (int oi = 0; oi < nOrient; ++oi)
@@ -6064,9 +6350,21 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             const PreparedOrientation &po = prepared[start + oi];
             for (const PreparedBeam &pb : po.beams)
             {
+                if (paired && pb.edgeData.valid && pb.edgeData.nVertices > 0
+                    && pb.edgeData.nVertices <= 32
+                    && paired_lower_beam(pb, paired->depth))
+                {
+                    const int nv = pb.edgeData.nVertices;
+                    ++pairedLowerCounts[(size_t)oi * 9 + (nv > 8 ? 0 : nv)];
+                    ++paired->lowerBeams;
+                }
                 if (!pb.edgeData.valid || pb.edgeData.nVertices <= 0
                     || pb.edgeData.nVertices > 32)
                 {
+                    // The paired entry point checks every beam first, so this
+                    // is not reached in a paired call; decline it untouched.
+                    if (paired)
+                        return true;
                     // The fixed-size CUDA aperture representation cannot cover
                     // every clipped polygon. Keep the ENTIRE orientation on
                     // CPU: adding a single beam's Mueller matrix would lose its
@@ -6184,6 +6482,17 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                          && requestedStageMueller != 1
                          && !warpBeamsEnabled && nBeams4 > 0;
     const bool fixedBeam34 = splitBeam4 && compactAllAtLeast3;
+    // The paired pass has a kernel only for the coherent split beam4+8
+    // thread-reduction layout (with or without generic beams). With
+    // canUseBeam8 and no no-shadow output the kernel selection below takes
+    // fusedMueller, no staged output and no vertex-cache override; a warp
+    // or segmented launch is excluded here. Any other layout declines the
+    // batch before packing, and the caller runs the two plain passes.
+    const bool pairedWarpBeams = warpBeamsMode >= 0 ? warpBeamsMode != 0 : warpBeamsEnabled;
+    const bool pairedPack = paired && isCoh && !computeNoShadow && splitBeam4
+        && !pairedWarpBeams && !(segmentedFieldsSupported && denseCoherentGrid);
+    if (paired && !pairedPack)
+        return true;
     GpuUploadVector<GpuBeam> &hBeams = ws.hBeams;
     GpuUploadVector<GpuBeam4> &hBeams4 = ws.hBeams4;
     GpuUploadVector<GpuBeam8> &hBeams8 = ws.hBeams8;
@@ -6307,19 +6616,105 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         else if (packMixedBeam8)
             hBeamOffsets8[nOrient] = (int)bi8;
 
+        // Paired pass: inside each bucket range of an orientation the lower
+        // beams come first (in the same vertex-count order as a plain
+        // packing of the lower set), then the extra beams in the same order.
+        // beamOffsets4Quad becomes the first lower quad; pairedSplit holds
+        // the end of the lower beam4 range, the first extra quad, the end of
+        // the lower beam8 range and the end of the lower generic range.
+        if (pairedPack)
+        {
+            ws.hPairedSplit.assign((size_t)nOrient * 4, 0);
+            for (int oi = 0; oi < nOrient; ++oi)
+            {
+                const int *lowerCounts = &pairedLowerCounts[(size_t)oi * 9];
+                const int *allCounts = &compactVertexCounts[(size_t)oi * 9];
+                const int lowerQuad = hBeamOffsets4[oi]
+                    + lowerCounts[1] + lowerCounts[2] + lowerCounts[3];
+                const int lowerEnd4 = lowerQuad + lowerCounts[4];
+                int *split = &ws.hPairedSplit[(size_t)oi * 4];
+                split[0] = lowerEnd4;
+                split[1] = lowerEnd4 + (allCounts[1] - lowerCounts[1])
+                    + (allCounts[2] - lowerCounts[2])
+                    + (allCounts[3] - lowerCounts[3]);
+                split[2] = hBeamOffsets8[oi] + lowerCounts[5] + lowerCounts[6]
+                    + lowerCounts[7] + lowerCounts[8];
+                split[3] = packMixedBeam8 ? hBeamOffsets[oi] + lowerCounts[0] : 0;
+                if (fixedBeam34)
+                    hBeamOffsets4Quad[oi] = lowerQuad;
+            }
+        }
+
         if(g_gpuPackingWork){
             if(g_gpuPackingWork->begun||g_gpuPackingWork->start!=start||g_gpuPackingWork->count!=nOrient)
                 throw std::runtime_error("GPU packing hook changed batch identity");
             g_gpuPackingWork->begun=true;g_gpuPackingWork->work->BeforePacking();
         }
         const double packLoopStarted=timing ? gpu_now_ms():0;
+        int pairedLayoutError = 0;
 #pragma omp parallel for schedule(static) if(nOrient > 1 && nBeams >= 4096 && !g_gpuMultiWorker)
         for (int oi = 0; oi < nOrient; ++oi)
         {
             size_t out = (size_t)hBeamOffsets[oi];
             size_t out8 = packMixedBeam8 ? (size_t)hBeamOffsets8[oi] : 0;
             const PreparedOrientation &po = prepared[start + oi];
-            if (splitBeam4)
+            if (pairedPack)
+            {
+                // Two cursor sets: lower beams and extra beams. The beams are
+                // selected by index in one pass; no PreparedBeam is copied.
+                const int *allCounts = &compactVertexCounts[(size_t)oi * 9];
+                const int *lowerCounts = &pairedLowerCounts[(size_t)oi * 9];
+                const int *split = &ws.hPairedSplit[(size_t)oi * 4];
+                size_t lower[9] = {}, extra[9] = {};
+                lower[1] = (size_t)hBeamOffsets4[oi];
+                extra[1] = (size_t)split[0];
+                lower[5] = (size_t)hBeamOffsets8[oi];
+                extra[5] = (size_t)split[2];
+                for (int nv = 2; nv <= 8; ++nv)
+                {
+                    if (nv == 5)
+                        continue;
+                    lower[nv] = lower[nv - 1] + lowerCounts[nv - 1];
+                    extra[nv] = extra[nv - 1] + (allCounts[nv - 1] - lowerCounts[nv - 1]);
+                }
+                size_t lowerLarge = out;
+                size_t extraLarge = out + lowerCounts[0];
+                for (const PreparedBeam &pb : po.beams)
+                {
+                    const int nv = pb.edgeData.nVertices;
+                    size_t *cursor = paired_lower_beam(pb, paired->depth) ? lower : extra;
+                    if (nv <= 4)
+                        pack_prepared_gpu_compact_beam(
+                            pb, oi, scale, scale2, scaleOnPack, waveIndex,
+                            packedPhaseScale, AbsorptionCoefficient(),
+                            hBeams4[cursor[nv]++]);
+                    else if (nv <= 8)
+                        pack_prepared_gpu_compact_beam(
+                            pb, oi, scale, scale2, scaleOnPack, waveIndex,
+                            packedPhaseScale, AbsorptionCoefficient(),
+                            hBeams8[cursor[nv]++]);
+                    else
+                        pack_prepared_gpu_beam<GpuBeam, 32>(
+                            pb, oi, scale, scale2, scaleOnPack, waveIndex,
+                            packedPhaseScale, AbsorptionCoefficient(),
+                            hBeams[cursor == lower ? lowerLarge++ : extraLarge++]);
+                }
+                // Every range must end exactly where the next one starts.
+                const bool layoutOk = lower[4] == (size_t)split[0]
+                    && extra[4] == (size_t)hBeamOffsets4[oi + 1]
+                    && lower[8] == (size_t)split[2]
+                    && extra[8] == (size_t)hBeamOffsets8[oi + 1]
+                    && (!fixedBeam34 || (lower[3] == (size_t)hBeamOffsets4Quad[oi]
+                                         && extra[3] == (size_t)split[1]))
+                    && (!packMixedBeam8 || (lowerLarge == (size_t)split[3]
+                                            && extraLarge == (size_t)hBeamOffsets[oi + 1]));
+                if (!layoutOk)
+                {
+#pragma omp atomic write
+                    pairedLayoutError = 1;
+                }
+            }
+            else if (splitBeam4)
             {
                 size_t cursor[9] = {};
                 cursor[1] = (size_t)hBeamOffsets4[oi];
@@ -6391,6 +6786,15 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             }
         }
         if(timing)tPackLoop=gpu_now_ms()-packLoopStarted;
+        if (pairedLayoutError)
+        {
+            // Internal inconsistency of the paired layout: nothing has been
+            // uploaded or accumulated yet, so decline and let the caller run
+            // the two plain passes.
+            std::fprintf(stderr, "GPU paired-depth pass: packing layout mismatch; "
+                                 "using two separate passes for this batch\n");
+            return true;
+        }
         if(g_gpuPackingWork){g_gpuPackingWork->work->AfterPacking();g_gpuPackingWork->finished=true;}
         if (beamStats)
         {
@@ -6519,6 +6923,8 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     if (!ensure_device_capacity(ws.m, ws.mCap, mCount)) return failDirect("alloc-mueller");
     if (stageMueller && !ensure_device_capacity(ws.mOrient, ws.mOrientCap, (size_t)nOrient * gridCount * 16)) return failDirect("alloc-orient-mueller");
     if (computeNoShadow && !ensure_device_capacity(ws.mNoShadow, ws.mNoShadowCap, mCount)) return failDirect("alloc-mueller-ns");
+    if (pairedPack && !ensure_device_capacity(ws.pairedSplit, ws.pairedSplitCap, ws.hPairedSplit.size())) return failDirect("alloc-paired-split");
+    if (pairedPack && !ensure_device_capacity(ws.mPairedLower, ws.mPairedLowerCap, mCount)) return failDirect("alloc-paired-mueller");
     if (timing) tEnsure = gpu_now_ms() - t0;
 
     t0 = timing ? gpu_now_ms() : 0.0;
@@ -6600,7 +7006,8 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         if (splitBeam4 && cudaMemcpy(ws.beamOffsets4, hBeamOffsets4.data(), hBeamOffsets4.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-offsets4");
         if (fixedBeam34 && cudaMemcpy(ws.beamOffsets4Quad, hBeamOffsets4Quad.data(), hBeamOffsets4Quad.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-offsets4-quad");
         if ((splitBeam4 || useMixedBeam8) && cudaMemcpy(ws.beamOffsets8, hBeamOffsets8.data(), hBeamOffsets8.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-offsets8");
-        if (g_gpuPackCacheToken != 0)
+        if (pairedPack && cudaMemcpy(ws.pairedSplit, ws.hPairedSplit.data(), ws.hPairedSplit.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-paired-split");
+        if (g_gpuPackCacheToken != 0 && !pairedPack)
         {
             ws.packedCacheToken = g_gpuPackCacheToken;
             ws.packedStart = start;
@@ -6621,6 +7028,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     if (!fusedMueller && computeNoShadow && cudaMemset(ws.jNoShadow, 0, jCount * sizeof(GpuReal)) != cudaSuccess) return failDirect("memset-j-ns");
     if (cudaMemset(ws.m, 0, mCount * sizeof(GpuReal)) != cudaSuccess) return failDirect("memset-m");
     if (computeNoShadow && cudaMemset(ws.mNoShadow, 0, mCount * sizeof(GpuReal)) != cudaSuccess) return failDirect("memset-m-ns");
+    if (pairedPack && cudaMemset(ws.mPairedLower, 0, mCount * sizeof(GpuReal)) != cudaSuccess) return failDirect("memset-paired-m");
     if (timing) tCopy = gpu_now_ms() - t0;
 
     t0 = timing ? gpu_now_ms() : 0.0;
@@ -6678,7 +7086,54 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             segments=count;
         else if (count>=4) cudaGetLastError();
     }
-    if (fusedMueller)
+    if (pairedPack && !(fusedMueller && !stageMueller && !useWarpBeams && segments == 0
+                        && (useBeam8 || useMixedBeam8) && !noVertexCache))
+    {
+        // The early check above should make this unreachable. Nothing has
+        // been accumulated and the pack cache is not valid: decline.
+        std::fprintf(stderr, "GPU paired-depth pass: kernel selection mismatch; "
+                             "using two separate passes for this batch\n");
+        return true;
+    }
+    if (pairedPack)
+    {
+        const dim3 pairedGrid = useThreadGrid3D ? threadGrid3D : dim3((unsigned int)diffractionGrid);
+        const dim3 pairedBlock = useThreadGrid3D ? threadBlock3D : dim3((unsigned int)block);
+        const int *offsetsLarge = useMixedBeam8 ? ws.beamOffsets : nullptr;
+        const int *offsetsQuad = fixedBeam34 ? ws.beamOffsets4Quad : nullptr;
+        typedef decltype(&diffraction_grid_mueller_paired_kernel<false, false, false>) PairedKernel;
+        PairedKernel kernel = nullptr;
+        if (useThreadGrid3D)
+        {
+            if (fixedBeam34)
+                kernel = useMixedBeam8 ? &diffraction_grid_mueller_paired_kernel<true, true, true>
+                                       : &diffraction_grid_mueller_paired_kernel<true, true, false>;
+            else
+                kernel = useMixedBeam8 ? &diffraction_grid_mueller_paired_kernel<true, false, true>
+                                       : &diffraction_grid_mueller_paired_kernel<true, false, false>;
+        }
+        else
+        {
+            if (fixedBeam34)
+                kernel = useMixedBeam8 ? &diffraction_grid_mueller_paired_kernel<false, true, true>
+                                       : &diffraction_grid_mueller_paired_kernel<false, true, false>;
+            else
+                kernel = useMixedBeam8 ? &diffraction_grid_mueller_paired_kernel<false, false, true>
+                                       : &diffraction_grid_mueller_paired_kernel<false, false, false>;
+        }
+        kernel<<<pairedGrid, pairedBlock>>>(
+            ws.beams4, ws.beamOffsets4, offsetsQuad,
+            ws.beams8, ws.beamOffsets8,
+            ws.beams, offsetsLarge, ws.pairedSplit,
+            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+            ws.vf, ws.weights, nAz, nZen, nOrient,
+            diffractionWaveIndex, diffractionWi2,
+            gpu_effective_eps1(m_eps1), m_eps2,
+            real(m_complWave), imag(m_complWave),
+            real(m_invComplWave), imag(m_invComplWave),
+            m_legacySign ? 1 : 0, ws.m, ws.mPairedLower);
+    }
+    else if (fusedMueller)
     {
         if (segments) {
             const dim3 segmentedGrid(diffractionGrid,segments);
@@ -7280,6 +7735,12 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     std::vector<GpuReal> &hMns = ws.hMNoShadow;
     if (cudaMemcpy(hM.data(), ws.m, mCount * sizeof(GpuReal), cudaMemcpyDeviceToHost) != cudaSuccess) return failDirect("copy-m-host");
     if (computeNoShadow && cudaMemcpy(hMns.data(), ws.mNoShadow, mCount * sizeof(GpuReal), cudaMemcpyDeviceToHost) != cudaSuccess) return failDirect("copy-m-ns-host");
+    if (pairedPack)
+    {
+        ws.hMPairedLower.resize(mCount);
+        if (cudaMemcpy(ws.hMPairedLower.data(), ws.mPairedLower, mCount * sizeof(GpuReal), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return failDirect("copy-paired-m-host");
+    }
     if (timing) tD2h = gpu_now_ms() - t0;
 
     t0 = timing ? gpu_now_ms() : 0.0;
@@ -7299,9 +7760,26 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     cellNs[k] += mn[k];
             }
         }
+    if (pairedPack)
+    {
+        Arr2D &lowerM = *paired->lower;
+        for (int p = 0; p < nAz; ++p)
+            for (int t = 0; t <= nZen; ++t)
+            {
+                const GpuReal *m = &ws.hMPairedLower[(size_t)(p * (nZen + 1) + t) * 16];
+                double *cell = lowerM.RawCell(p, t);
+                for (int k = 0; k < 16; ++k)
+                    cell[k] += m[k];
+            }
+        paired->used = true;
+    }
     if (timing)
     {
         tAdd = gpu_now_ms() - t0;
+        if (pairedPack)
+            std::fprintf(stderr,
+                         "GPU timing paired shared pass depth=%d orient=%d beams=%zu lower_beams=%zu\n",
+                         paired->depth, nOrient, nBeams, paired->lowerBeams);
         std::fprintf(stderr,
                      "GPU timing diffract path=%s reduction=%s layout=%s block=%d orient=%d beams=%zu nAz=%d nZen=%d count=%.3fms pack=%.3fms ensure=%.3fms grid=%.3fms copy=%.3fms kernels=%.3fms d2h=%.3fms add=%.3fms total=%.3fms pinned_bytes=%zu\n",
                      splitBeam4 ? (useMixedBeam8
