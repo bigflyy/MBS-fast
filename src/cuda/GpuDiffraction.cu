@@ -1155,6 +1155,133 @@ __device__ inline void add_stable_edge_quotient_gpu(
     sumImag += (GpuReal)(pr*localImag + pi*localReal);
 }
 
+// The fused double-single phase path is the default of the double_single
+// profile for beams whose coordinates are already scaled by the wave number
+// (UnitWave). -DMBS_GPU_DS_LEGACY_PHASE restores the previous arithmetic; the
+// experimental local-phase-edges variant also keeps it.
+#if defined(MBS_GPU_PHASE_DS) && !defined(MBS_GPU_LOCAL_PHASE_EDGES) && !defined(MBS_GPU_DS_LEGACY_PHASE)
+#define MBS_GPU_DS_FUSED_PHASE 1
+#endif
+
+#ifdef MBS_GPU_DS_FUSED_PHASE
+// Polygon diffraction integral with fused double-single vertex phases.
+//
+// Same edge formula as compute_beam_integral_cached_gpu below, for UnitWave
+// beams. Differences, all in how the numbers are formed, not in the formula:
+//  - every vertex phase A*x + B*y + common is built from exact FMA products
+//    and exact TwoSum steps (MbsDS::dot2, add_loose), then reduced and
+//    evaluated by MbsDS::sincos_float_loose: about half the FP32 operations
+//    of the general two-word operators, the same accuracy class;
+//  - the small-phase test reuses the vertex phases that are needed anyway;
+//  - an edge whose phase step |C*delta| is below 0.125 uses the cancellation-
+//    free half-angle quotient in FP32 instead of switching all vertices of
+//    the beam to the two-word trigonometry. The quotient
+//        exp(i*p)*(exp(i*z)-1)/C = exp(i*p)*delta*(-(z/2)*sinc(z/2)^2 + i*sinc(z))
+//    has no subtraction of nearly equal phasors, so it needs no extra digits.
+template <int MaxVertices, typename BeamT>
+__device__ inline bool compute_beam_integral_ds_fused_gpu(const BeamT &b,
+                                                          int nv,
+                                                          GpuReal waveIndex,
+                                                          GpuReal eps1,
+                                                          GpuReal complWaveR,
+                                                          GpuReal complWaveI,
+                                                          GpuReal invComplWaveR,
+                                                          GpuReal invComplWaveI,
+                                                          int legacySign,
+                                                          int singularCorrection,
+                                                          GpuReal A,
+                                                          GpuReal B,
+                                                          GpuReal absA,
+                                                          GpuReal absB,
+                                                          DsReal commonPhase,
+                                                          bool &usedSmallPhase,
+                                                          GpuReal &fr,
+                                                          GpuReal &fi)
+{
+    // Local vertex phases A*x + B*y as loose pairs, and their largest size.
+    DsReal local[MaxVertices];
+    GpuReal maxLocal = 0.0f;
+    for (int v = 0; v < nv; ++v)
+    {
+        local[v] = MbsDS::dot2(A, b.x[v], B, b.y[v]);
+        maxLocal = fmaxf(maxLocal, fabsf(local[v].hi));
+    }
+
+    // Small-phase cone: the moment expansion replaces the edge formula. The
+    // moment routine repeats the test in two-word arithmetic; if it disagrees
+    // at the 1e-3 boundary, the regular path below is used.
+    usedSmallPhase = false;
+    if (maxLocal <= 1.0e-3f)
+    {
+        GpuReal smallPhaseReal = 0.0f, smallPhaseImag = 0.0f;
+        if (small_phase_polygon_factor_gpu<true>(
+                b, nv, A, B, waveIndex, smallPhaseReal, smallPhaseImag))
+        {
+            usedSmallPhase = true;
+            const GpuReal sign = legacySign ? 1.0f : -1.0f;
+            const GpuReal areaR = sign * invComplWaveR * b.beam_area;
+            const GpuReal areaI = sign * invComplWaveI * b.beam_area;
+            cmul(areaR, areaI, smallPhaseReal, smallPhaseImag, fr, fi);
+            return true;
+        }
+    }
+
+    // Vertex phasors exp(i*(local + common)).
+    GpuReal vc[MaxVertices], vs[MaxVertices];
+    for (int v = 0; v < nv; ++v)
+        MbsDS::sincos_float_loose(MbsDS::add_loose(local[v], commonPhase),
+                                  &vs[v], &vc[v]);
+
+    GpuReal sr = 0.0f, si = 0.0f;
+    const bool useX = absB > absA;
+    const int nEdge = useX ? b.nEdgeX : b.nEdgeY;
+    for (int ii = 0; ii < nEdge; ++ii)
+    {
+        const int e = useX ? b.edge_valid_x[ii] : b.edge_valid_y[ii];
+        const int en = (e + 1 < nv) ? e + 1 : 0;
+        // Edge coefficient and the coordinate step along the integration axis.
+        const GpuReal coefficient = useX ? A + b.slope_yx[e] * B
+                                         : A * b.slope_xy[e] + B;
+        const GpuReal delta = useX ? b.x[en] - b.x[e] : b.y[en] - b.y[e];
+        const GpuReal absCoefficient = fabsf(coefficient);
+        const GpuReal step = coefficient * delta;
+        if (fabsf(step) < 0.125f && (singularCorrection || absCoefficient > eps1))
+        {
+            // Short phase step: half-angle quotient, no cancellation.
+            const GpuReal half = 0.5f * step;
+            const GpuReal sincHalf = MbsDS::sinc_small(half);
+            const GpuReal localReal = -half * delta * sincHalf * sincHalf;
+            const GpuReal localImag = delta * MbsDS::sinc_small(step);
+            sr += vc[e] * localReal - vs[e] * localImag;
+            si += vc[e] * localImag + vs[e] * localReal;
+        }
+        else if (absCoefficient > eps1)
+        {
+            const GpuReal inv = 1.0f / coefficient;
+            sr += (vc[en] - vc[e]) * inv;
+            si += (vs[en] - vs[e]) * inv;
+        }
+        else if (singularCorrection)
+        {
+            // Near-zero coefficient on a very long edge: previous two-word form.
+            add_stable_edge_quotient_gpu<true>(
+                vc[e], vs[e], delta, coefficient, waveIndex, sr, si);
+        }
+    }
+    if (useX)
+    {
+        sr /= B; si /= B;
+    }
+    else
+    {
+        const GpuReal inv_nA = -1.0f / A;
+        sr *= inv_nA; si *= inv_nA;
+    }
+    cmul(complWaveR, complWaveI, sr, si, fr, fi);
+    return true;
+}
+#endif
+
 template <int MaxVertices, bool UnitWave = false,
           bool NativePhase = false, typename BeamT>
 __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
@@ -1180,6 +1307,13 @@ __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
 {
     if (nv > MaxVertices)
         return false;
+#ifdef MBS_GPU_DS_FUSED_PHASE
+    if (UnitWave && !NativePhase)
+        return compute_beam_integral_ds_fused_gpu<MaxVertices>(
+            b, nv, waveIndex, eps1, complWaveR, complWaveI,
+            invComplWaveR, invComplWaveI, legacySign, singularCorrection,
+            A, B, absA, absB, commonPhase, usedSmallPhase, fr, fi);
+#endif
     GpuReal smallPhaseReal = 0.0, smallPhaseImag = 0.0;
     usedSmallPhase = small_phase_polygon_factor_gpu<UnitWave>(
         b, nv, A, B, waveIndex, smallPhaseReal, smallPhaseImag);
@@ -1349,6 +1483,21 @@ __device__ inline bool compute_beam_jones_context_limited_gpu(const BeamT &b,
     // internal beam in the normal branch.  The small-phase moment branch has
     // no vertex phasors, so it applies the common phase below as before.
     DsReal commonPhase = 0.0;
+#ifdef MBS_GPU_DS_FUSED_PHASE
+    if (UnitWave)
+    {
+        // -(sin_t*(cp*cenx + sp*ceny) - cos_t*cenz) from exact FMA products;
+        // the same value as the general two-word expression below.
+        const DsReal sinPart = MbsDS::mul_float(
+            MbsDS::dot2(cp, b.cenx, sp, b.ceny), sin_t);
+        const float cosPart = MbsDS::mul_rn(cos_t, b.cenz);
+        const float cosRemainder = MbsDS::fma_rn(cos_t, b.cenz, -cosPart);
+        DsReal sum = MbsDS::two_sum(cosPart, -sinPart.hi);
+        sum.lo = MbsDS::add_rn(sum.lo, MbsDS::add_rn(cosRemainder, -sinPart.lo));
+        commonPhase = MbsDS::normalize(sum);
+    }
+    else
+#endif
     {
         const DsReal dpSin = (DsReal)cp * (DsReal)b.cenx
                            + (DsReal)sp * (DsReal)b.ceny;

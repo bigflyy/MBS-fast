@@ -517,6 +517,11 @@ void PrintVersion()
     std::cout << " fp32-diffraction-storage trace-geometry-fp64";
 #ifdef MBS_GPU_PHASE_DS
     std::cout << " phase-build-double-single phase-trig-double-single phase-trig-fallback-fp64 moments-double-single reduction-double-single";
+#if !defined(MBS_GPU_LOCAL_PHASE_EDGES) && !defined(MBS_GPU_DS_LEGACY_PHASE)
+    // Fused vertex-phase arithmetic (docs/DS_FUSED_PHASE.md); a distinct
+    // token keeps it from being bridged to checkpoints of the previous kernel.
+    std::cout << " vertex-phase-fused";
+#endif
 #elif defined(MBS_GPU_PHASE_FP32)
     std::cout << " phase-build-mixed phase-trig-fp32";
 #elif defined(MBS_GPU_PHASE_REDUCED)
