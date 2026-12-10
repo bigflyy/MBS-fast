@@ -84,3 +84,15 @@ with and without `MBS_PO_PAIRED_SEPARATE=1`):
 FP64: both output files of both blocks agree with the frozen FP64 baseline binary within 6.5e-16 of M11 (the
 baseline itself repeats only to about 3e-16, because the kernels add orientations with atomics). float_ds: the
 difference from the FP64 baseline is the same with and without the shared pass (3.0e-6 and 8.6e-7 of M11).
+
+Notes from the review (2026-12-11):
+
+- The shared kernel evaluates every beam with the helper that the plain kernel uses for the upper batch's layout.
+  When the upper batch contains beams with more than 8 vertices, its 5-8 vertex beams go through the mixed8 helper.
+  In the double-single build that helper uses the general (not the fused) phase arithmetic. A lower beam may
+  therefore be evaluated with slightly different single-precision rounding than in a separate lower pass. The set
+  of beams is the same; FP64 and the other profiles are not affected (there the two helpers differ only by
+  multiplications by exactly 1).
+- `pairedLowerDiffractionSeconds` (`_phase_timings.tsv`) now counts only the orientations that still need a
+  separate lower pass. The time of the shared pass is part of the upper diffraction time.
+- A paired packing invalidates the plain pack cache before it touches the host staging buffers.

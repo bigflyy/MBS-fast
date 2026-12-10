@@ -6493,6 +6493,11 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         && !pairedWarpBeams && !(segmentedFieldsSupported && denseCoherentGrid);
     if (paired && !pairedPack)
         return true;
+    // A paired packing overwrites the host staging buffers that a cached plain
+    // packing describes; drop that cache before any of them is touched, so a
+    // later decline cannot leave it marked valid over different contents.
+    if (pairedPack)
+        ws.packedCacheValid = false;
     GpuUploadVector<GpuBeam> &hBeams = ws.hBeams;
     GpuUploadVector<GpuBeam4> &hBeams4 = ws.hBeams4;
     GpuUploadVector<GpuBeam8> &hBeams8 = ws.hBeams8;
