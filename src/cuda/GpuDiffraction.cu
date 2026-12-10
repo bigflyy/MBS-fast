@@ -6489,7 +6489,10 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     // or segmented launch is excluded here. Any other layout declines the
     // batch before packing, and the caller runs the two plain passes.
     const bool pairedWarpBeams = warpBeamsMode >= 0 ? warpBeamsMode != 0 : warpBeamsEnabled;
+    // Batches with generic (over 8 vertex) beams also keep the two passes:
+    // the paired kernel's generic variants have not been run against FP64.
     const bool pairedPack = paired && isCoh && !computeNoShadow && splitBeam4
+        && nBeamsLarge == 0
         && !pairedWarpBeams && !(segmentedFieldsSupported && denseCoherentGrid);
     if (paired && !pairedPack)
         return true;

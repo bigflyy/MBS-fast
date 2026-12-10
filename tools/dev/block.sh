@@ -76,6 +76,16 @@ case "$block" in
     args=(--particle 1 100 50 --backend cuda
           --cutoff-profile balanced --max-reflections 10 --sobol-seed "$n" 53
           --theta-grid-file "$dir/theta_back41.csv" --phi-points 32) ;;
+  # Built-in convex shapes whose beams can have more than 8 vertices (generic CUDA beams),
+  # paired depths 8/6. Paired depth supports convex particles only.
+  drox_gpu|bullet_gpu)
+    n="${MBS_BLOCK_N:-64}"
+    case "$block" in drox_gpu) shape=(--particle 4 20) ;; *) shape=(--particle 2 20 10) ;; esac
+    # No symmetry assumption for these shapes.
+    common=(--method po --refractive-index 1.3116 0 --wavelength-um .532 --po-shadow-model projected
+            --symmetry 1 1 --threads "$threads" --close --haar-alpha --profile-phases --no-text-reports)
+    args=("${shape[@]}" --backend cuda --cutoff-profile off --max-reflections 8 --paired-depth 6
+          --sobol-seed "$n" 41 --theta-grid-file "$dir/theta181.csv" --phi-points 32) ;;
   *) echo "unknown block $block" >&2; exit 2 ;;
 esac
 

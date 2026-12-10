@@ -64,8 +64,10 @@ plain kernels, and its numbers do not change:
   analytic control), no resident GPU tracing, `MBS_PO_PAIRED_SEPARATE` not set;
 - every orientation of the batch has `lowerSharesUpper`, and every beam fits the CUDA aperture representation;
 - single device, no pack cache token, no analytic packing overlap;
-- the batch would use the split beam4+8 thread-reduction layout (with or without generic beams), not a warp,
-  staged-Mueller, segmented or non-compact kernel.
+- the batch would use the split beam4+8 thread-reduction layout without generic (over 8 vertex) beams, not a
+  warp, staged-Mueller, segmented or non-compact kernel. Batches with generic beams keep two passes: the paired
+  kernel's generic variants exist but were not run against FP64 (on the built-in droxtal and bullet, the batches
+  that had generic beams did not share anyway).
 
 The resident GPU tracer (`HandleResidentConvexGpu`) still runs two passes.
 
