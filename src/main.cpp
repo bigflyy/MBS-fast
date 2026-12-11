@@ -1699,7 +1699,7 @@ AngleRange GetRange(const ArgPP &parser, const std::string &key,
 
 static std::string PreparedRecipe(const ArgPP& args,bool memoryProfile=false){
     // Observation coordinates and output destinations cannot affect a beam.
-    const std::set<std::string> omit={"o","close","log","no_text_reports","profile_phases","grid","tgrid","nphi","trace_cache_mb","po_prepare_threads","threads","chunk","orientation_pipeline","orientation_prefix_output",
+    const std::set<std::string> omit={"o","close","log","no_text_reports","profile_phases","grid","tgrid","nphi","trace_cache_mb","po_prepare_threads","threads","chunk","orientation_pipeline","orientation_prefix_output","phi_subrules",
         // These files/threads affect the control estimator after beam
         // preparation. In fullauto each angular packet has another weight
         // file; including its path discarded otherwise identical CPU traces.
@@ -3012,6 +3012,7 @@ int RunCalculation(int argc, const char* argv[])
             tracer->m_haarAlpha = args.IsCatched("haar_alpha") || args.IsCatched("so3_rule");
             tracer->m_pairedDepth = args.IsCatched("paired_depth")?args.GetIntValue("paired_depth"):0;
             tracer->m_orientationPrefixCounts=config.orientationPrefixCounts;
+            tracer->m_phiSubrules=config.phiSubrules;
             tracer->m_haarMirrorAudit = args.IsCatched("haar_mirror_audit");
             tracer->m_haarRotationAudit = args.IsCatched("haar_rotation_audit")?args.GetStringValue("haar_rotation_audit"):"";
             tracer->m_sobolOffset = args.IsCatched("sobol_offset")
@@ -3437,6 +3438,8 @@ int RunCalculation(int argc, const char* argv[])
                     }
                     DevTimeline::Mark("m_trace_call");
                     tracer->TraceFromSobolSeed(nOrient, seed, betaSym, gammaSym);
+                    if (!tracer->m_phiSubrules.empty() && mpi_rank == 0 && !tracer->m_phiSubrulesWritten)
+                        throw std::runtime_error("--phi-subrules outputs were not written by this request path");
                     DevTimeline::Mark("m_trace_return");
                 }
                 else if (useSobolRing)

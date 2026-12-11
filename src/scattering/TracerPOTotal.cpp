@@ -54,6 +54,7 @@
 #include <memory>
 #include <mutex>
 #include <sys/stat.h>
+#include <cerrno>
 
 #if defined(__GNUC__)
 #define MBS_MAYBE_UNUSED __attribute__((unused))
@@ -6047,6 +6048,17 @@ void TracerPOTotal::TraceWeightedOrientations(
     }
     if(m_pairedDepth&&(m_particle->IsConcave()||m_particle->isAggregated||m_mpiSize!=1||computeNoShadow||m_analyticFacetSamples||m_analyticBackscatter||m_analyticAzimuthGaussian))
         throw std::runtime_error("paired-depth cache unsupported for this geometry/pruning/diagnostic mode; use independent traces");
+    m_phiSubrulesWritten=false;
+    if(!m_phiSubrules.empty()){
+        // RunConfig refuses the other options; these depend on run state.
+        if(m_mpiSize!=1||lastPrefix||m_pairedDepth||computeNoShadow||m_analyticBackscatter||m_analyticFacetSamples
+           ||m_analyticAzimuthGaussian||handlerPO->IsFftEnabled()||handlerPO->FftPhiFactor()>1)
+            throw std::runtime_error("--phi-subrules supports only one-rank unpaired native PO requests without FFT, prefixes, no-shadow or diagnostic outputs");
+        const int requestPhi=handlerPO->m_sphere.nAzimuth;
+        for(int rule:m_phiSubrules){const int stride=rule>0?requestPhi/rule:0;
+            if(rule<=0||rule>=requestPhi||requestPhi%rule!=0||(stride&(stride-1))!=0)
+                throw std::runtime_error("--phi-subrules does not divide this request's azimuth grid by a power of two");}
+    }
 
 
     std::unique_ptr<AnalyticBackscatter::ReturnControl> analyticControl;
@@ -7721,6 +7733,11 @@ void TracerPOTotal::TraceWeightedOrientations(
         if(!revision)throw std::runtime_error("cannot write paired-depth integral revision");
         std::cout<<"Paired depth "<<m_pairedDepth<<": "<<(handlerPO->isCoh?"coherent field":"incoherent per-beam Mueller sum")<<" recomputed from shared convex trace; "<<lowerName<<".dat"<<std::endl;
     }
+    // --phi-subrules: keep the mirrored cells before the facet correction
+    // below changes M in place. Each rule repeats that correction on its own
+    // subgrid with the same formulas and summation order as a request at N.
+    std::unique_ptr<Arr2D> phiSubruleCells;
+    if(!m_phiSubrules.empty())phiSubruleCells.reset(new Arr2D(handlerPO->M));
     std::vector<double> facetRawMeans,facetHybridMeans;
     if(facetControl)
     {
@@ -7940,6 +7957,77 @@ void TracerPOTotal::TraceWeightedOrientations(
             std::string nsName = m_resultDirName + "_noshadow";
             handlerPO->WriteMatricesToFile(nsName, m_incomingEnergy);
             std::swap(handlerPO->M, handlerPO->M_noshadow);
+        }
+
+        if (phiSubruleCells)
+        {
+            // OUTPUT/BASE -> OUTPUT/phi_N/BASE.dat, _analytic_facets.tsv and
+            // _integrals.tsv: the files a separate request at N would write.
+            const size_t slash = m_resultDirName.rfind('/');
+            const std::string folder = slash == std::string::npos ? std::string(".") : m_resultDirName.substr(0, slash);
+            const std::string base = slash == std::string::npos ? m_resultDirName : m_resultDirName.substr(slash + 1);
+            const int requestAz = handlerPO->m_sphere.nAzimuth;
+            const double requestStep = handlerPO->m_sphere.azinuthStep;
+            const bool textReports = handlerPO->m_writeTextReports;
+            const auto restore = [&](){
+                handlerPO->m_sphere.nAzimuth = requestAz;
+                handlerPO->m_sphere.azinuthStep = requestStep;
+                handlerPO->m_writeTextReports = textReports;
+                handlerPO->m_quietIntegralLog = false;
+            };
+            for (int rule : m_phiSubrules)
+            {
+                const int stride = nAz / rule;
+                const std::string directory = folder + "/phi_" + std::to_string(rule);
+                if (mkdir(directory.c_str(), 0755) != 0 && errno != EEXIST)
+                    throw std::runtime_error("cannot create phi subrule folder '" + directory + "': " + std::strerror(errno));
+                std::string name = directory + "/" + base;
+                Arr2D rows(rule + 1, nZen + 1, 4, 4);
+                rows.ClearArr();
+                for (int p = 0; p < rule; ++p)
+                    for (int t = 0; t <= nZen; ++t)
+                        rows.replace(p, t, (*phiSubruleCells)(static_cast<unsigned>(p * stride), t));
+                if (facetControl)
+                {
+                    // Same expression as the request's own summary above:
+                    // the division by the rule count stays inside each term.
+                    std::ofstream file((name + "_analytic_facets.tsv").c_str());
+                    file << std::setprecision(17)
+                         << "theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight" << boundColumn;
+                    for (int t = 0; t < facetRows; ++t)
+                    {
+                        const auto known = facetControl->Mean(t);
+                        const double wr = facetWeights[t][0], ws = facetWeights[t][1];
+                        double raw = 0, ref = 0, shadow = 0;
+                        for (int p = 0; p < rule; ++p)
+                        {
+                            const size_t cell = static_cast<size_t>(p) * stride * facetRows + t;
+                            raw += rows(p, t, 0, 0) / rule; ref += facetReflectionCells[cell] / rule; shadow += facetShadowCells[cell] / rule;
+                            rows(p, t, 0, 0) += wr * (known.reflection - facetReflectionCells[cell])
+                                + (shadowOff ? 0 : ws * (known.shadow - facetShadowCells[cell]));
+                        }
+                        const double sampled = wr * ref + (shadowOff ? 0 : ws * shadow), mean = wr * known.reflection + (shadowOff ? 0 : ws * known.shadow);
+                        file << RadToDeg(facetTheta[t]) << '\t' << raw << '\t' << known.reflection << '\t'
+                             << (shadowOff ? 0 : known.shadow) << '\t' << ref << '\t' << (shadowOff ? 0 : shadow)
+                             << '\t' << raw - sampled << '\t' << raw + mean - sampled << '\t'
+                             << facetControl->RefinementError() << '\t' << facetSetupSeconds << '\t' << wr << '\t' << ws << '\t' << facetControl->RowRefinementError(t) << '\n';
+                    }
+                    file.flush();
+                    if (!file) throw std::runtime_error("cannot write phi subrule facet summary '" + name + "_analytic_facets.tsv'");
+                }
+                handlerPO->m_sphere.nAzimuth = rule;
+                handlerPO->m_sphere.azinuthStep = 2.0 * M_PI / rule;
+                handlerPO->m_writeTextReports = false;
+                handlerPO->m_quietIntegralLog = true;
+                handlerPO->M.Swap(rows);  // pointer exchange: no copy, cannot throw
+                try { handlerPO->WriteMatricesToFile(name, m_incomingEnergy); }
+                catch (...) { handlerPO->M.Swap(rows); restore(); throw; }
+                handlerPO->M.Swap(rows);
+                restore();
+            }
+            m_phiSubrulesWritten = true;
+            std::cout << "Phi subrules: " << m_phiSubrules.size() << " azimuth rules written from the same "
+                      << nAz << "-point cells under " << folder << "/phi_N" << std::endl;
         }
 
         DevTimeline::Mark("t_stats_begin");

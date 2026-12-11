@@ -395,6 +395,8 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"nphi", "phi-points", 1, "N", "Scattering grid",
          "Explicit scattering-azimuth count used for the equivalent laboratory-alpha average. Overrides NPHI embedded in --scattering-grid.",
          false, {"alpha-points"}},
+        {"phi_subrules", "phi-subrules", 1, "N[,N...]", "Scattering grid",
+         "Worker option: also write the azimuth average of each smaller rule N (P/N a power of two, P = --phi-points) from the same cells, under OUTPUT/phi_N/. Seeded Haar Sobol PO only.", true},
         {"max_theta_points", "max-theta-points", 1, "N", "Scattering grid",
          "Hard upper limit for adaptive theta points; default 4097."},
         {"max_phi_points", "max-phi-points", 1, "N", "Scattering grid",
