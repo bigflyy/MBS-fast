@@ -3,6 +3,8 @@
 #include "GpuAnalyticFacet.h"
 
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <sstream>
 
 #ifdef USE_CUDA
@@ -25,6 +27,29 @@ bool EvaluateAnalyticAzimuthGaussianGpu(
     const std::vector<double>&,const std::vector<double>&,int,
     std::vector<double>&,std::vector<double>&,
     std::vector<AnalyticAzimuthGaussian::Values>*) { return false; }
+#endif
+
+#ifdef USE_CUDA
+// cudaGetDeviceProperties fills every attribute of a device and takes
+// milliseconds; a persistent fullauto worker asked for it on every request.
+// Device properties cannot change while a process runs, so keep each device's
+// first successful answer. Free memory is still queried on every call.
+static cudaError_t CachedDeviceProperties(cudaDeviceProp &prop, int device)
+{
+    static std::mutex mutex;
+    static std::map<int, cudaDeviceProp> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto found = cache.find(device);
+    if (found != cache.end())
+    {
+        prop = found->second;
+        return cudaSuccess;
+    }
+    const cudaError_t err = cudaGetDeviceProperties(&prop, device);
+    if (err == cudaSuccess)
+        cache.emplace(device, prop);
+    return err;
+}
 #endif
 
 bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
@@ -64,7 +89,7 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
     for (int index = 0; index < count; ++index)
     {
         cudaDeviceProp visibleProp;
-        err = cudaGetDeviceProperties(&visibleProp, index);
+        err = CachedDeviceProperties(visibleProp, index);
         if (err != cudaSuccess)
         {
             error = std::string("cudaGetDeviceProperties failed for device ")
@@ -81,7 +106,7 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
     }
 
     cudaDeviceProp prop;
-    err = cudaGetDeviceProperties(&prop, deviceId);
+    err = CachedDeviceProperties(prop, deviceId);
     if (err != cudaSuccess)
     {
         error = std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(err);
