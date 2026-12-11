@@ -5,7 +5,7 @@
 #
 # Usage: e2e_fullauto.sh CASE BUILD:BINARY [BUILD:BINARY...]
 #   CASE - name in the case statement below
-# Environment: MBS_RUN_TIMEOUT seconds per run (default 600), MBS_E2E_THREADS (default 4).
+# Environment: MBS_RUN_TIMEOUT seconds per run (default 600), MBS_E2E_THREADS (default 4, or auto).
 # Output per run: ~/mbs/runs/e2e_CASE__BUILD__BINARYNAME (see wsl_run.sh).
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +14,9 @@ threads="${MBS_E2E_THREADS:-4}"
 export MBS_RUN_TIMEOUT="${MBS_RUN_TIMEOUT:-600}"
 export MBSDEV_LOG_ALL=1
 common=(--method po --ri 1.3116 0 --wavelength-um 0.532 --threads "$threads" --close)
+# MBS_E2E_THREADS=auto leaves --threads out: fullauto then sizes its workers itself
+# (required by --fullauto-gpu-workers N with --fullauto-dispatch-threads).
+[ "$threads" = auto ] && common=(--method po --ri 1.3116 0 --wavelength-um 0.532 --close)
 case "$name" in
   # Small column, everything automatic, loose target: the shortest complete run.
   col2_e10)  args=(--particle 1 2 1 --fullauto 0.10) ;;

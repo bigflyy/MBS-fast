@@ -1,0 +1,90 @@
+diff --git a/src/geometry/Intersection.h b/src/geometry/Intersection.h
+index 29912e7..17a7185 100644
+--- a/src/geometry/Intersection.h
++++ b/src/geometry/Intersection.h
+@@ -252,24 +252,55 @@ inline Point3f intersect_i(const Point3f &a1, const Point3f &a2,
+ struct PreparedClippingEdge
+ {
+     Point3f origin, edge, normal, transverse;
++    // inward = normal x edge. The side value of is_inside_i, (edge x q).normal,
++    // equals the triple product q.(normal x edge), which costs one dot product
++    // per vertex instead of a cross product and a dot product. The two
++    // roundings differ by at most about 2^-47 |edge||q||normal| (a few ulp of
++    // each term), while is_inside_i's decision boundary lies at
++    // side = -2^-40 * |edge| max(|edge|,|q|) |normal|. So the cheap value
++    // decides alone whenever it is more than 1/16 of the band away from that
++    // boundary (more than 8 times the worst rounding difference); inside that
++    // margin the old expression decides. The decisions, and therefore every
++    // clipped polygon, are the same as before bit for bit.
++    // MBS_CLIP_TRIPLE_LEGACY uses the old expression for every vertex.
++    Point3f inward;
+     double edgeLengthSquared, normalLengthSquared, transverseLengthSquared;
+     PreparedClippingEdge(const Point3f& p1,const Point3f& p2,const Point3f& n)
+         : origin(p1),edge(p2-p1),normal(n),transverse(CrossProduct(edge,normal)),
++          inward(CrossProduct(normal,edge)),
+           edgeLengthSquared(edge.cx*edge.cx+edge.cy*edge.cy+edge.cz*edge.cz),
+           normalLengthSquared(DotProduct(normal,normal)),
+           transverseLengthSquared(DotProduct(transverse,transverse)) {}
+     bool Contains(const Point3f& x)const
+     {
+         const double qx=x.cx-origin.cx,qy=x.cy-origin.cy,qz=x.cz-origin.cz;
+-        const double crossX=edge.cy*qz-edge.cz*qy;
+-        const double crossY=edge.cz*qx-edge.cx*qz;
+-        const double crossZ=edge.cx*qy-edge.cy*qx;
+-        const double side=crossX*normal.cx+crossY*normal.cy+crossZ*normal.cz;
+-        if(side>=0.0)return true;
++#ifndef MBS_CLIP_TRIPLE_LEGACY
++        const double side=qx*inward.cx+qy*inward.cy+qz*inward.cz;
++        // Infinite or NaN values (overflowing coordinates) skip the fast tests:
++        // the old expression can give NaN where the new one gives infinity.
++        const bool finiteSide=std::fabs(side)<=DBL_MAX;
++        // side >= 0: the old value is at least -2^-47 scale, inside the band.
++        if(finiteSide&&side>=0.0)return true;
++#endif
+         const double offsetLengthSquared=qx*qx+qy*qy+qz*qz;
+         const double scaleSquared=edgeLengthSquared*std::max(edgeLengthSquared,offsetLengthSquared)*normalLengthSquared;
+         const double epsilonSquared=GEOMETRY_RELATIVE_EPSILON*GEOMETRY_RELATIVE_EPSILON;
+-        return side*side<=epsilonSquared*scaleSquared;
++        const double limit=epsilonSquared*scaleSquared;
++#ifndef MBS_CLIP_TRIPLE_LEGACY
++        if(finiteSide&&limit<=DBL_MAX){
++            const double sideSquared=side*side;
++            // (1 -+ 1/16)^2 rounded outward: 0.875 and 1.13.
++            if(sideSquared<=0.875*limit)return true;
++            if(sideSquared>1.13*limit)return false;
++        }
++        // Near the band edge, or non-finite values: the old expression decides.
++#endif
++        const double crossX=edge.cy*qz-edge.cz*qy;
++        const double crossY=edge.cz*qx-edge.cx*qz;
++        const double crossZ=edge.cx*qy-edge.cy*qx;
++        const double oldSide=crossX*normal.cx+crossY*normal.cy+crossZ*normal.cz;
++        if(oldSide>=0.0)return true;
++        return oldSide*oldSide<=limit;
+     }
+     Point3f Intersect(const Point3f& a1,const Point3f& a2,bool& ok)const
+     {
+diff --git a/tests/test_prepared_clipping_edge.cpp b/tests/test_prepared_clipping_edge.cpp
+index 0b440ab..ebabaf4 100644
+--- a/tests/test_prepared_clipping_edge.cpp
++++ b/tests/test_prepared_clipping_edge.cpp
+@@ -14,6 +14,19 @@ int main(){
+         for(const Point3f& p:{point(),p1,p2,p1+(p2-p1)*.5,p1+point()*1e-14}){
+             assert(prepared.Contains(p)==is_inside_i(p,p1,p2,normal));++checked;
+         }
++        // Points placed near the outer limit of the tolerance band, where the
++        // cheap side value hands the decision to the old expression:
++        // side = q.(normal x edge) = s for q = t*edge + s*w/|w|^2, w = normal x edge.
++        const Point3f edge=p2-p1,w=CrossProduct(normal,edge);
++        const double ww=DotProduct(w,w),ee=DotProduct(edge,edge),nn=DotProduct(normal,normal);
++        if(ww>0)for(int k=0;k<8;++k){
++            const double t=random(rng)*2,f=0.85+0.3*(random(rng)+1)/2;
++            const double qq=ee*t*t,band=GEOMETRY_RELATIVE_EPSILON*std::sqrt(ee*std::max(ee,qq)*nn);
++            const Point3f p=p1+edge*t+w*(-f*band/ww);
++            if(prepared.Contains(p)!=is_inside_i(p,p1,p2,normal)){
++                std::cout<<"FAIL band-edge side test scale="<<scale<<" trial="<<trial<<" f="<<f<<"\n";return 1;}
++            ++checked;
++        }
+         const Point3f a=point(),b=trial%13?point():a+(p2-p1);
+         bool oldOk=false,newOk=false;const Point3f old=intersect_i(a,b,p1,p2,normal,oldOk),now=prepared.Intersect(a,b,newOk);
+         assert(oldOk==newOk);
