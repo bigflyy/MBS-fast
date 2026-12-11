@@ -911,7 +911,13 @@ struct Engine {
     void ConfigureWorkerEnvironment(const std::string& gpu)const{
         if(config.useGpu){setenv("CUDA_VISIBLE_DEVICES",gpu.c_str(),1);unsetenv("MBS_GPU_DEVICE");
             if(WorkersOnGpu(gpu)>1&&(!getenv("MBS_GPU_MEM_FRACTION")||!*getenv("MBS_GPU_MEM_FRACTION")))
-                setenv("MBS_GPU_MEM_FRACTION",Number(WorkerGpuFraction(gpu)).c_str(),1);}
+                setenv("MBS_GPU_MEM_FRACTION",Number(WorkerGpuFraction(gpu)).c_str(),1);
+            // A CUDA worker's OpenMP team runs short packing regions between GPU
+            // calls while its own tracing threads do the CPU work. Spinning idle
+            // team threads took about a third of all worker CPU and slowed the
+            // tracing threads on a busy machine; sleeping threads change no result.
+            // An explicit user setting is kept.
+            if(!getenv("OMP_WAIT_POLICY"))setenv("OMP_WAIT_POLICY","PASSIVE",1);}
         if(!getenv("MBS_HOST_MEM_BUDGET_MB"))setenv("MBS_HOST_MEM_BUDGET_MB",Number(hostBudgetMb).c_str(),1);
     }
     std::string WorkerResourceFields(const std::string& gpu)const{
