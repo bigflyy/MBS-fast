@@ -50,9 +50,20 @@ runs; fullauto's statistics and decisions were left alone.
 9. **CUDA device properties cached per process.** A persistent worker re-read every device's properties on
    each request; the GPU check now costs about 0.16 ms per request after the first.
 
+10. **Two GPU workers by default where the machine has room** (fifth session). Without
+   `--fullauto-gpu-workers`, CUDA PO fullauto starts two worker processes per GPU when each gets 4 or more
+   physical cores (at most 8 threads) and a host memory budget of 2 GiB or more, and every selected GPU is in the
+   shared compute mode with 7.5 GiB or more, half of it free at the start. One worker traces while the other's
+   diffraction runs, and the many small calibration requests overlap. Any thread, placement or memory option,
+   `--fullauto-gpus auto`, and bullets, droxtals and joined rosettes (their GPU tracing paths need one worker per
+   GPU) keep one worker. The decision is written to the result folder (`gpu_workers_auto_v1.txt`, report
+   `gpu_workers_decision.json`) and repeated on resume and compatible resume. Every request is the same job
+   either way; only its placement changes.
+
 Switches to get the old behaviour back: `make -C gpu float_ds_legacy` (previous double-single arithmetic, own
 binary name), `MBS_PO_PAIRED_SEPARATE=1` (two passes for paired requests), `MBS_PO_PAIRED_EAGER_COPY=1` (copy the lower-depth
-lists during preparation), `OMP_WAIT_POLICY=ACTIVE` (spinning OpenMP threads in CUDA workers). There is no switch to force the plain
+lists during preparation), `OMP_WAIT_POLICY=ACTIVE` (spinning OpenMP threads in CUDA workers), `--fullauto-gpu-workers 1` (one worker per
+GPU). There is no switch to force the plain
 layout in fullauto; calibration picks it when its time budget allows the comparison and the plain layout is at
 least 3% faster.
 
@@ -199,6 +210,39 @@ of M11 (noise floor 4e-16; a rebuild with the committed header matched the refer
 not the side decisions but how the compiler contracted the surrounding inlined clipping arithmetic into FMAs. FP64
 "equal to rounding" checks catch this; unit tests of the decisions alone do not.
 
+### Fifth session (2026-12-11 evening): two GPU workers by default (change 10)
+
+Same automatic command, no thread option given, so each build uses its own default. Interleaved rounds
+(`tools/dev/g_job2.sh` on the laptop; the same three variants on a desktop with an RTX 3090 Ti and 16 physical
+cores):
+
+| Machine | Previous default (one worker) | New default (two workers) | New build, `--fullauto-gpu-workers 1` |
+|---|---|---|---|
+| RTX 4070 Laptop, 8 cores, 2 x 4 threads, 5 rounds | 74, 66, 68, 76, 78 s (median 73.8) | 52, 47, 57, 49, 65 s (median 52.3) | 69, 62, 76, 64, 71 s (median 68.9) |
+| RTX 3090 Ti, 16 cores, 2 x 8 threads, 4 rounds | 30.0, 30.0, 30.1, 29.5 s | 21.0, 20.8, 20.8, 20.8 s | 29.9, 29.8, 29.7, 29.5 s |
+| RTX 3090 Ti, phi 16 and depth 10 fixed, 3 rounds | 10.8, 10.7, 11.0 s | 7.2, 7.3, 7.4 s | 10.9, 11.0, 10.8 s |
+
+The new default was faster in every round on both machines: 29% less wall time on the laptop, 31-32% on the
+desktop. CPU time rose 9% on the laptop and fell 6-9% on the desktop. The desktop runs shared its CPU
+with another long CPU job of about 5 cores.
+
+Answers. FP64 build, fixed command: two workers against the previous build on the laptop 4.4e-16 of M11, one
+against two workers on the desktop 4.3e-16, with the same error estimate. Double-single: automatic runs agree to
+1.5e-8 to 8e-8 when they take the same path. In the fixed command on the desktop, every one-worker double-single
+run (fourteen, with 4, 8 or 16 threads, two GPU memory shares and two host budgets) and one run with two workers of
+4 threads took one path, and every run with two workers of 8 threads (five) took the other, 2.7e-3 of M11 away (estimated errors 3.57% and 3.55% of a 5%
+target). The first difference is in the control-weight fit of the phi calibration: data that differ by about
+1e-8 land on the two sides of its accept rule for a few rows. The FP64 run takes the two-worker path (2.6e-7 from
+it, 2.7e-3 from the one-worker double-single path), so the new default is the one that agrees with FP64 there.
+This is the double-single rounding meeting a discrete rule, like the two sampling paths seen between identical
+one-worker runs before; each path meets the target.
+
+Checks of the rule (`tools/dev/g_job1.sh`): two workers chosen with no option; one worker with
+`--fullauto-gpu-workers 1` and with `--threads 4`; a checkpointed run started again in the same folder reused its
+saved decision and recomputed nothing; a droxtal kept one worker. Droxtal timing (`--particle 4 20 --fullauto 0.10`)
+was inconclusive: every variant, forced two workers included, exceeded 15 minutes. Not run: compatible resume
+and the restart after a depth promotion (both read the saved decision; checked by reading only).
+
 ### Production blocks (single worker requests copied from real runs, replayed)
 
 Kernel time, RTX 4070 Laptop:
@@ -245,10 +289,10 @@ are within 5e-8 to 8e-6 for both.
   (change 4) it overlaps CPU tracing with GPU diffraction: median 83 s -> 68 s on the README column, 4-24% with
   phi and depth fixed, less host memory than before. Builds of the previous branch head and of upstream should
   still be given `--orientation-pipeline` by hand.
-- **On an 8-core machine, try two GPU workers**: `--fullauto-gpu-workers 2 --fullauto-dispatch-threads 4`
-  without `--threads` (workers x threads must not exceed the physical cores). Median 44 s vs 68 s on the automatic
-  README run here, answers equal within 3e-8 of M11. Each worker holds its own GPU buffers, so check GPU memory
-  for large particles first.
+- **Two GPU workers are the default where the machine has room** (change 10). Leave `--threads` out to get
+  them; any thread option keeps one worker. `gpu_workers_decision.json` in the result folder says what was chosen
+  and why. Give `--fullauto-gpu-workers 1` on a GPU that other jobs also use: the rule checks free memory at the
+  start, not later load.
 - **For reproducible timings, fix phi and depth** (`--phi-points`, `--max-reflections`) once a first run has
   chosen them: fullauto's automatic depth and phi choices use single request timings and can change between
   identical runs on a busy machine, with or without these changes. A fixed depth also changes the error budget:
@@ -270,8 +314,10 @@ are within 5e-8 to 8e-6 for both.
 - The narrow-packet trial of fullauto (512/1024-orientation packets for requests of 2048 or more orientations
   with few angle rows) is retired: the worker-side cap of change 4 gives every request 8 packets, and the trial's
   2048-orientation pilots could no longer differ.
-- Only one GPU model was measured. The relative gains should carry over to other consumer cards; absolute times
-  will not.
+- Changes 1-9 were measured on one GPU model (RTX 4070 Laptop); change 10 also on an RTX 3090 Ti. The relative
+  gains should carry over to other consumer cards; absolute times will not.
+- Two GPU workers stay off for bullets, droxtals and joined rosettes, whose GPU tracing paths need one worker; a
+  droxtal comparison did not finish in 15 minutes per run.
 
 ## Tools
 
@@ -285,4 +331,7 @@ two builds, alternating), `probes.sh` (builds and runs repository probe tests). 
 outside processing, from the history log), `MBSDEV_TIMELINE=FILE` with `timeline.py` (time between fixed points
 of every worker request), `eval5.sh` (alternating whole runs of several build and environment variants). Fourth
 session: `f10_job*.sh` (the queue jobs behind the fourth-session numbers), `MBS_E2E_THREADS=auto` in
-`e2e_fullauto.sh` (leave `--threads` out, as two GPU workers require).
+`e2e_fullauto.sh` (leave `--threads` out, as two GPU workers require). Fifth session: `g_job1.sh` and `g_job2.sh`
+(rule checks, FP64 check, default-against-default rounds), `history_diff.py` (decisions that differ between two
+result folders), `job_compare.py`, `job_unmatched.py` and `control_columns.py` (request-by-request comparison of
+two runs kept with `--fullauto-storage legacy`).
