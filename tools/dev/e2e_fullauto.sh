@@ -28,6 +28,9 @@ case "$name" in
   col5_e05_fixed) args=(--particle 1 5 2 --fullauto 0.05 --phi-points 16 --max-reflections 10) ;;
   # Larger column, backward cone (the GPU use case of the README, scaled down).
   col20_back_e05) args=(--particle 1 20 10 --fullauto 0.05 --fullauto-theta-range 170 180) ;;
+  # Built-in droxtal: many-facet particle, where fullauto may pick the packet-hybrid
+  # GPU tracer (only tried with one worker per GPU).
+  drox20_e10) args=(--particle 4 20 --fullauto 0.10) ;;
   *) echo "unknown case $name" >&2; exit 2 ;;
 esac
 first=1
