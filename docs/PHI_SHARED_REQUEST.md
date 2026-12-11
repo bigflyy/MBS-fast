@@ -40,6 +40,32 @@ candidates (1, 2, 4, ..., 64) traces the same 8 training and 8 validation scramb
   requests: it is rare and per candidate.
 - A switch brings the old behaviour back (environment `MBS_FULLAUTO_PHI_SHARED=0` or a `--fullauto-...` option).
 
+## Decided and found after the design review (2026-12-11)
+
+- Owner's choice for pricing: "Time 2 own runs" (each candidate's validation scrambles 0 and 1 run standalone; time
+  x 4 is its cost), as upstream's tiled path does.
+- Independent design review (Opus), checked against the code:
+  - A split must be a job folder of its own: stored jobs are validated by `folder/result/result.dat`,
+    `result_analytic_facets.tsv`, `stdout.log` and a metadata line with `seconds > 0` and checksums
+    (`ValidateStoredJob`, FullAuto.cpp about line 661). Plan: a derived job per candidate whose source manifest
+    names the shared request; the shared request's receipt also covers the subrule files; split identities are
+    derived from the shared identity and the rule, so a resume can split again.
+  - The split's `seconds` must be defined, or later angular assembly and working rechecks that reuse the split
+    (`SameSampling`, `ForecastFullGridCost`) would price phi=N with the time of the request at 64. Plan: the
+    candidate's standalone time per scramble.
+  - The score-floor screen is on by default for coherent runs (`MBS_FULLAUTO_PHI_SCORE_FLOOR`, FullAuto.cpp line
+    1164); its branch re-runs training standalone. The shared path must use its own training there.
+  - Raw-phi reuse (`FullAutoRawPhi.inc`) checks seeds 0 and 1 against direct requests, so the standalone timing
+    scrambles are validation seeds 0 and 1.
+  - Two GPU workers are the default now: a timing request beside a request at 64 would look slower than it is.
+    The timing pairs run as their own batch, before the shared requests.
+  - The worker kernel layout depends on orientations x directions (`GpuDiffraction.cu` about lines 6457, 6891), so
+    FP64 subrule outputs are equal to rounding, not bit-equal; the acceptance bound is set from a measurement.
+  - Each subrule also needs its own `result_integrals.tsv`, which the completion receipt hashes.
+- Gain estimate corrected: the score floor already skips training for screened candidates, and 30-40 of the
+  measured requests (pilot refinement, raw-phi checks, a second calibration after a mirror check, working
+  rechecks) are not touched. Phi selection 22 s -> about 10-14 s on the README run, to be measured.
+
 ## Expected gain and risks
 
 - Requests in a full phi selection: about 7 x 16 = 112 now; about 7 x 2 + 14 = 28 shared. A shared request costs
