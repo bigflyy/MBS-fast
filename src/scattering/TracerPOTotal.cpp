@@ -818,8 +818,9 @@ public:
             m_safeBytesPerOrientation, observedSafe);
         // Resident-device output has no host beam allocation. Do not learn a
         // misleading zero-cost estimate from those successful GPU chunks.
-        if(maximumBytes>static_cast<long long>(sizeof(PreparedOrientation)))
+        if(maximumBytes>static_cast<long long>(sizeof(PreparedOrientation))){
             PreparedMemoryProfile::Observe(m_profileKey,observedSafe,prepared.size());
+            m_lastObservedSafe=observedSafe;}
 
         // Only count initialized beam descriptors in the packet currently held
         // by the CUDA consumer. Reserve capacity and pointed-to allocations
@@ -855,6 +856,18 @@ public:
         return occupiedBytes;
     }
 
+    // Paired depth with deferred lower lists (lowerDeferred): the lower update
+    // above sees empty lists and learns nothing. Count those orientations as
+    // the eager copy did, with the size just learned from their upper lists,
+    // which is never smaller than a lower list of the same orientations. The
+    // memory profile keeps a maximum, so only its observation count changes,
+    // and it changes back to the count of the eager copy.
+    void ObserveDeferredLower(size_t count)
+    {
+        if (count && m_lastObservedSafe > 0)
+            PreparedMemoryProfile::Observe(m_profileKey, m_lastObservedSafe, count);
+    }
+
 private:
     long long PacketBudget(long long occupiedBytes) const
     {
@@ -866,6 +879,7 @@ private:
     long long m_safeBytesPerOrientation;
     std::string m_profileKey;
     bool m_reported = false;
+    long long m_lastObservedSafe = 0;
 };
 
 struct AutoFullThetaWorkKey
@@ -6308,6 +6322,18 @@ void TracerPOTotal::TraceWeightedOrientations(
     double preparedWaitSeconds=0.0,producerWaitSeconds=0.0;
     const auto processingStarted=std::chrono::steady_clock::now();
     DevTimeline::Mark("t_proc_begin");
+    // Paired depth: copy the lower-depth beams during the parallel preparation
+    // (the old behaviour) when a shared pass cannot use the upper beams in this
+    // request anyway, so the copy stays off the diffraction thread; otherwise
+    // fill them only for the rare batch that needs a separate lower pass.
+    // The conditions mirror sharePairedCpu and sharedLowerGpu in processBlock.
+    // MBS_PO_PAIRED_EAGER_COPY=1 always copies.
+    const bool pairedSeparateForced=EnvEnabled("MBS_PO_PAIRED_SEPARATE");
+    const bool sharedLowerPassPossible=handlerPO->IsGpuEnabled()
+        ?(handlerPO->isCoh&&!computeNoShadow&&!handlerPO->IsFftEnabled()&&!m_analyticFacetSamples&&!analyticControl
+          &&!pairedSeparateForced&&!EnvEnabled("MBS_GPU_OVERLAP_ANALYTIC_PACK"))
+        :!pairedSeparateForced;
+    const bool eagerLowerCopy=m_pairedDepth&&(EnvEnabled("MBS_PO_PAIRED_EAGER_COPY")||!sharedLowerPassPossible);
     double rotationCpuSeconds = 0.0;
     double traceCpuSeconds = 0.0;
     double prepareCpuSeconds = 0.0;
@@ -6732,11 +6758,11 @@ void TracerPOTotal::TraceWeightedOrientations(
                     if(m_pairedDepth&&reusePrepared){auto& lower=block.lower[i];lower.sinZenith=weight;
                         // Exactly PairedDepthSelect::Lower of the upper beams: the CPU
                         // diffraction of these beams is shared by both depths below.
-                        lower.lowerSharesUpper=true;
-                        size_t lowerCount=0;
-                        for(const auto& beam:chunkPrepared[i].beams)lowerCount+=beam.nActs<=m_pairedDepth||beam.isExternal;
-                        lower.beams.reserve(lowerCount);
-                        for(const auto& beam:chunkPrepared[i].beams)if(beam.nActs<=m_pairedDepth||beam.isExternal)lower.beams.push_back(beam);
+                        // The beams are not copied here: the shared passes read the
+                        // upper beams, and a separate lower pass fills them first
+                        // (MaterializeLowerBeams). MBS_PO_PAIRED_EAGER_COPY=1 copies now.
+                        lower.lowerSharesUpper=true;lower.lowerDeferred=true;lower.beams.clear();
+                        if(eagerLowerCopy)MaterializeLowerBeams(chunkPrepared[i],lower,m_pairedDepth);
                         // Summed over exactly these beams, in this order, while
                         // the upper beams were prepared (PrepareBeamRange).
                         lower.extinctionOt=localHandler.m_pairedLowerExtinctionOt;}
@@ -6834,6 +6860,8 @@ void TracerPOTotal::TraceWeightedOrientations(
         const auto started=std::chrono::steady_clock::now();
         if(m_pairedDepth)memoryChunks.Update(block.lower,"Paired depth",m_mpiRank);
         const auto occupied = memoryChunks.Update(block.prepared,"Orientation average",m_mpiRank,credit);
+        if(m_pairedDepth){size_t deferred=0;for(const auto& lower:block.lower)deferred+=lower.lowerDeferred;
+            memoryChunks.ObserveDeferredLower(deferred);}
         block.memoryAccounted=true;
         memoryAccountingSeconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
         return occupied;
@@ -7291,6 +7319,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                     if(!sharedGpu.empty()&&sharedGpu[run]){++run;continue;}
                     int runEnd=run;while(runEnd<thisChunk&&(sharedGpu.empty()||!sharedGpu[runEnd]))++runEnd;
                     separate+=runEnd-run;
+                    for(int i=run;i<runEnd;++i)MaterializeLowerBeams(chunkPrepared[i],block.lower[i],m_pairedDepth);
                     for(int start=run;start<runEnd;){const int count=handlerPO->SelectGpuOrientationBatchSize(block.lower,start,runEnd-start);
                         if(!handlerPO->HandleOrientationsToLocalGpu(block.lower,start,count,lower,dummy))throw std::runtime_error("paired-depth GPU diffraction failed");
                         start+=count;
@@ -7310,6 +7339,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                     for(int i=0;i<thisChunk;++i){
                         // Already in sharedLower from the upper loop.
                         if(sharedLower&&block.lower[i].lowerSharesUpper)continue;
+                        MaterializeLowerBeams(chunkPrepared[i],block.lower[i],m_pairedDepth);
                         handlerPO->HandleBeamsToLocal(block.lower[i],local,fields,nullptr);
                         HandlerPO::AddToMuellerLocal(fields,block.lower[i].sinZenith,local,nAz,nZen);fields[0].ClearArr();}
                     #pragma omp critical
@@ -7407,6 +7437,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                         if(m_pairedDepth){
                             block.residentLower.reset(new Arr2D(nAz+1,nZen+1,4,4));block.residentLower->ClearArr();
                             Arr2D lowerNS(nAz+1,nZen+1,4,4);lowerNS.ClearArr();
+                            for(int i=0;i<size;++i)MaterializeLowerBeams(block.prepared[i],block.lower[i],m_pairedDepth);
                             for(int first=0;first<size;){
                                 const int batch=handlerPO->SelectGpuOrientationBatchSize(block.lower,first,size-first);
                                 if(!handlerPO->HandleOrientationsToLocalGpu(block.lower,first,batch,*block.residentLower,lowerNS)){

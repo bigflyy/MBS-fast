@@ -275,7 +275,30 @@ struct PreparedOrientation
     // isExternal, in the same order (PairedDepthSelect::Lower of the upper
     // set). The diffraction of those beams can then be shared by both depths.
     bool lowerSharesUpper = false;
+    // With lowerSharesUpper: the beams are not copied yet (beams is empty).
+    // A separate lower-depth pass fills them from the upper orientation with
+    // MaterializeLowerBeams first; the shared passes read the upper beams.
+    bool lowerDeferred = false;
 };
+
+/// Fill a deferred lower orientation (lowerDeferred) with the beams of its upper
+/// orientation that have nActs <= depth or are external, in the same order:
+/// exactly the list the preparation used to copy. Does nothing otherwise.
+inline void MaterializeLowerBeams(const PreparedOrientation &upper,
+                                  PreparedOrientation &lower, int depth)
+{
+    if (!lower.lowerDeferred)
+        return;
+    size_t count = 0;
+    for (const auto &beam : upper.beams)
+        count += beam.nActs <= depth || beam.isExternal;
+    lower.beams.clear();
+    lower.beams.reserve(count);
+    for (const auto &beam : upper.beams)
+        if (beam.nActs <= depth || beam.isExternal)
+            lower.beams.push_back(beam);
+    lower.lowerDeferred = false;
+}
 
 /// Which beams of a prepared orientation HandleBeamsToLocal processes.
 /// Lower and Extra split the set at a paired reflection depth: Lower keeps
