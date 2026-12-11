@@ -324,6 +324,12 @@ public:
                       PreparedOrientation &out);
     void PrepareBeams(ReturnedBeams &beams, double sinZenith, PreparedOrientation &out);
     double ComputeForwardExtinctionOt(const PreparedOrientation &prepared) const;
+    /// Paired depth: PrepareBeams also sums the forward extinction of the
+    /// lower-depth subset (beams with nActs <= m_pairedLowerDepth and external
+    /// beams), in the same beam order as a separate pass over that subset.
+    /// The result is left in m_pairedLowerExtinctionOt. 0 disables it.
+    int m_pairedLowerDepth = 0;
+    double m_pairedLowerExtinctionOt = 0.0;
 #ifdef USE_CUDA
     // Native-request boundary only, before producers start. Frees capacity
     // retained by the opt-in bounded resident path; legacy TLS is untouched.
@@ -568,5 +574,10 @@ public:
 private:
     template<class Range>
     void PrepareBeamRange(Range &beams, double sinZenith, PreparedOrientation &out);
+    /// Body of ComputeForwardExtinctionOt. Paired=true also accumulates the
+    /// lower-depth subset into *lowerExtinction (same terms, same order).
+    template<bool Paired>
+    double ForwardExtinctionOt(const PreparedOrientation &prepared, int lowerDepth,
+                               double *lowerExtinction) const;
     void WriteGroupMatrices(Arr2D &matrices, const std::string &name);
 };

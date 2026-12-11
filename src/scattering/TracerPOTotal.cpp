@@ -6555,6 +6555,9 @@ void TracerPOTotal::TraceWeightedOrientations(
             HandlerPO localHandler(&localParticle, &m_incidentLight,
                                    handlerPO->nTheta, m_scattering->m_wave);
             localHandler.ConfigureForThreadLocalPrepare(*handlerPO, localScatter);
+            // The shared lower subset below takes its forward extinction from
+            // the same pass that prepares the upper beams.
+            localHandler.m_pairedLowerDepth=m_pairedDepth;
 
             std::vector<Beam> localBeams;
             ReturnedBeams packed;
@@ -6727,8 +6730,13 @@ void TracerPOTotal::TraceWeightedOrientations(
                         // Exactly PairedDepthSelect::Lower of the upper beams: the CPU
                         // diffraction of these beams is shared by both depths below.
                         lower.lowerSharesUpper=true;
+                        size_t lowerCount=0;
+                        for(const auto& beam:chunkPrepared[i].beams)lowerCount+=beam.nActs<=m_pairedDepth||beam.isExternal;
+                        lower.beams.reserve(lowerCount);
                         for(const auto& beam:chunkPrepared[i].beams)if(beam.nActs<=m_pairedDepth||beam.isExternal)lower.beams.push_back(beam);
-                        lower.extinctionOt=localHandler.ComputeForwardExtinctionOt(lower);}
+                        // Summed over exactly these beams, in this order, while
+                        // the upper beams were prepared (PrepareBeamRange).
+                        lower.extinctionOt=localHandler.m_pairedLowerExtinctionOt;}
                     block.outputEnergies[i] = localHandler.m_outputEnergy - beforeOutput;
                 }
                 else
