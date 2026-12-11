@@ -81,6 +81,8 @@ void CompleteNative(Job& j) {
 }
 void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::string>>& commands,const std::vector<size_t>& todo,const std::function<void(size_t)>& onComplete={}){
     if(todo.empty())return;
+    DevTimeline::Mark("c_dispatch_begin");
+    struct DispatchEndMark{~DispatchEndMark(){DevTimeline::Mark("c_dispatch_end");}}dispatchEndMark;
     // Native completion markers remain individually durable. Only the
     // reconstructible discovery journal is flushed as a bounded batch.
     IndexAppendBatch indexWrites(*this);
@@ -115,7 +117,7 @@ void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::str
         // cannot be raised by a later automatic preparation decision.
         const auto safeCap=gpuChunkRetryCaps.find(WorkerIdentity(workerGpus[slot]));
         if(safeCap!=gpuChunkRetryCaps.end())j.dispatchChunk=GpuChunkRetry::LimitCommand(commands[index],j.dispatchChunk,safeCap->second);
-        begun[index]=Seconds();
+        begun[index]=Seconds();DevTimeline::Mark("c_launch");
         if(firstBegun[index]<0)firstBegun[index]=begun[index];
         // Publish ownership before sending work, so a controller-only crash
         // remains detectable. Flush the launch files AFTER the worker starts:
@@ -151,6 +153,7 @@ void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::str
         const bool sent=memoryMode?WorkerProtocol::SendMemoryStreamRequest(service.fd,root,stagingBytes[index],request,MemoryWorkerStreamInputs(commands[index]),
             [&](const WorkerProtocol::StreamFile& file,const WorkerProtocol::StreamWriter& writer){memoryStore->ReadStream(root+"/"+file.path,writer);}):WorkerProtocol::Send(service.fd,request);
         Require(sent,"persistent worker channel closed; see "+j.folder+"/stdout.log");
+        DevTimeline::Mark("c_sent");
         if(!packJobs)launchFiles.Commit();
         Log("worker_start","{\"folder\":"+Quoted(j.folder)+",\"command_file\":"+Quoted(j.folder+"/command.args")+",\"pid\":"+Number(j.pid)
             +",\"gpu\":"+Quoted(workerGpus[slot])+WorkerResourceFields(workerGpus[slot])+",\"count\":"+Number(j.count)+",\"offset\":"+Number(j.offset)+",\"seed\":"+Number(j.seed)
@@ -168,8 +171,10 @@ void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::str
             std::vector<size_t> ready;for(size_t slot=0;slot<slots;++slot)if(events[slot].revents)ready.push_back(slot);return ready;
         },[&](size_t slot,size_t& index){
                 index=size_t(slotJob[slot]);Job& j=result[index];int status=-1;
+                DevTimeline::Mark("c_ready");
                 const bool received=memoryMode?WorkerProtocol::ResultMemoryStream(services[slot]->fd,status,
                     [&](const WorkerProtocol::StreamFile& file,const WorkerProtocol::StreamReader& reader){AcceptMemoryWorkerStream(file,reader,j);}):WorkerProtocol::Result(services[slot]->fd,status);
+                DevTimeline::Mark("c_received");
                 // Collection failed before the result frame: only a diagnostic log was
                 // returned. Replay the identical seed, offset and angular rows.
                 if(memoryMode&&received&&status==WorkerProtocol::StagingCapacity&&stagingRetries[index]<3){
@@ -251,7 +256,9 @@ void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::str
                 if(next<todo.size())launch(slot,todo[next++]);
                 return true;
         },[&](size_t index){
+            DevTimeline::Mark("c_commit_begin");
             const double checkpointBegin=Seconds();CompleteNative(result[index]);const double committedSeconds=Seconds()-checkpointBegin;
+            DevTimeline::Mark("c_commit_end");
             checkpointSeconds+=committedSeconds;NativeCommitted(result[index],committedSeconds);
             MaybeMemoryCheckpoint();
             if(onComplete){const double callbackBegin=Seconds();onComplete(index);callbackSeconds+=Seconds()-callbackBegin;}

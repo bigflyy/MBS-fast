@@ -59,6 +59,7 @@
 #endif
 #include "PreparedReuse.h"
 #include "TraceCachePolicy.h"
+#include "DevTimeline.h"
 #ifdef USE_CUDA
 #include "cuda/GpuTraceCapacity.h"
 #endif
@@ -1766,8 +1767,10 @@ int RunCalculation(int argc, const char* argv[])
     RunConfig config;
     try
     {
+        DevTimeline::Mark("m_parse_begin");
         args.Parse(argc, argv);
         config = RunConfig::FromCommandLine(args, defaultGpu, cudaCompiled);
+        DevTimeline::Mark("m_parse_end");
     }
     catch (const std::bad_alloc &)
     {
@@ -1924,7 +1927,10 @@ int RunCalculation(int argc, const char* argv[])
     if (useGpu)
     {
         std::string gpuError;
-        if (!CheckGpuRuntime(gpuInfo, gpuError))
+        DevTimeline::Mark("m_gpu_check_begin");
+        const bool gpuReady = CheckGpuRuntime(gpuInfo, gpuError);
+        DevTimeline::Mark("m_gpu_check_end");
+        if (!gpuReady)
         {
             std::cerr << "ERROR: CUDA GPU backend is unavailable: "
                       << gpuError << "\n"
@@ -1981,8 +1987,10 @@ int RunCalculation(int argc, const char* argv[])
 
     // TODO: AggregateBuilder
 
+    DevTimeline::Mark("m_particle_begin");
     std::unique_ptr<Particle> particleOwner = CreateConfiguredParticle(args,refrIndex,wave,additionalSummary);
     Particle* particle = particleOwner.get();
+    DevTimeline::Mark("m_particle_end");
 
     additionalSummary += "\tRefractive index: " + to_string(re);
 
@@ -3427,7 +3435,9 @@ int RunCalculation(int argc, const char* argv[])
                         if (tgridEps <= 0) tgridEps = 0.05;
                         tracer->TraceAdaptiveTheta(std::max(64, nOrient), betaSym, gammaSym, tgridEps, 8, true);
                     }
+                    DevTimeline::Mark("m_trace_call");
                     tracer->TraceFromSobolSeed(nOrient, seed, betaSym, gammaSym);
+                    DevTimeline::Mark("m_trace_return");
                 }
                 else if (useSobolRing)
                 {
@@ -3918,6 +3928,7 @@ static int RunWorkerService(int fd,const char* executable) {
     PersistentWorkerMemory::TrimPolicy trimPolicy;
     std::vector<std::string> request;
     while(WorkerProtocol::Receive(fd,request)&&!request.empty()) {
+        DevTimeline::Mark("w_recv");
         const bool streamRequest=request.front()==WorkerProtocol::MemoryStreamRequestTag();
         const bool memoryRequest=streamRequest||request.front()==WorkerProtocol::MemoryRequestTag();
         std::unique_ptr<WorkerMemoryStage::Request> memoryStage;
@@ -3970,7 +3981,9 @@ static int RunWorkerService(int fd,const char* executable) {
         std::vector<const char*> args{executable};for(size_t i=3;i<request.size();++i)args.push_back(request[i].c_str());
         args.push_back(nullptr);
         int rc=0;
+        DevTimeline::Mark("w_calc_begin");
         {WorkerMemoryStage::IdentityScope identity(memoryStage.get());rc=RunCalculation(int(args.size()-1),args.data());}
+        DevTimeline::Mark("w_calc_end");
 #if defined(__GLIBC__)
         // Physics objects have been destroyed. Keep a bounded amount of
         // reusable arena memory between short requests. Pressure still forces
@@ -3991,6 +4004,7 @@ static int RunWorkerService(int fd,const char* executable) {
         }
 #endif
         std::cout.flush();std::cerr.flush();fflush(nullptr);
+        DevTimeline::Mark("w_trimmed");
         if(memoryRequest){
             // Close the two references to stdout.log before unlinking the RAM
             // tree. Otherwise an idle persistent worker would retain its pages.
@@ -4006,10 +4020,12 @@ static int RunWorkerService(int fd,const char* executable) {
                     if(WorkerProtocol::RelativeFilePath(memoryLog))diagnostic.push_back({memoryLog,std::string("ERROR: ")+error.what()+"\n"});
                     memoryStage.reset();WorkerProtocol::ReplyMemoryStreamSmall(fd,collectStatus,diagnostic);break;
                 }
+                DevTimeline::Mark("w_collected");
                 bool sent=false;
                 try{sent=WorkerProtocol::ReplyMemoryStream(fd,rc,files,[&](const WorkerProtocol::StreamFile& file,const WorkerProtocol::StreamWriter& writer){memoryStage->StreamFile(file.path,writer);});}
                 catch(const std::exception&){sent=false;} // A partial frame cannot receive a second status/diagnostic frame.
-                memoryStage.reset();if(!sent||rc!=0)break;continue;
+                DevTimeline::Mark("w_replied");
+                memoryStage.reset();DevTimeline::Mark("w_stage_freed");if(!sent||rc!=0)break;continue;
             }
             int replyCode=rc;std::vector<WorkerProtocol::File> files;
             try{files=memoryStage->Collect();}

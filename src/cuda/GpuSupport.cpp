@@ -94,6 +94,22 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
         error = std::string("cudaSetDevice failed: ") + cudaGetErrorString(err);
         return false;
     }
+    // Development experiment: how the host thread waits for the GPU
+    // (MBSDEV_GPU_SYNC=spin|yield|blocking; unset keeps the CUDA default,
+    // which spins when there are more CPU cores than GPUs).
+    if (const char *sync = std::getenv("MBSDEV_GPU_SYNC"))
+    {
+        const std::string mode(sync);
+        const unsigned flags = mode == "blocking" ? cudaDeviceScheduleBlockingSync
+            : mode == "yield" ? cudaDeviceScheduleYield
+            : mode == "spin" ? cudaDeviceScheduleSpin : cudaDeviceScheduleAuto;
+        err = cudaSetDeviceFlags(flags);
+        if (err != cudaSuccess)
+        {
+            error = std::string("cudaSetDeviceFlags failed: ") + cudaGetErrorString(err);
+            return false;
+        }
+    }
 
     GpuProcessLock processLock(deviceId);
     size_t freeBytes = 0;

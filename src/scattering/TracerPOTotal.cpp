@@ -2,6 +2,7 @@
 #include "BulletRosette.h"
 #include "ScatteringNonConvex.h"
 #include "PreparedReuse.h"
+#include "DevTimeline.h"
 #include "PreparedMemoryProfile.h"
 #include "HostMemoryReserve.h"
 #include "TracerPOTotal.h"
@@ -5992,6 +5993,7 @@ void TracerPOTotal::TraceWeightedOrientations(
     const std::vector<WeightedOrientation> &orientations,
     const std::string &label, double betaSym, double gammaSym)
 {
+    DevTimeline::Mark("t_begin");
     int nOrient = (int)orientations.size();
     if (nOrient <= 0)
         throw std::invalid_argument("orientation list must be non-empty");
@@ -6305,6 +6307,7 @@ void TracerPOTotal::TraceWeightedOrientations(
     double analyticPackOverlapSeconds=0.0;size_t analyticPackOverlapChunks=0;
     double preparedWaitSeconds=0.0,producerWaitSeconds=0.0;
     const auto processingStarted=std::chrono::steady_clock::now();
+    DevTimeline::Mark("t_proc_begin");
     double rotationCpuSeconds = 0.0;
     double traceCpuSeconds = 0.0;
     double prepareCpuSeconds = 0.0;
@@ -7603,6 +7606,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         std::cout<<log.str()<<std::endl;AppendTextLog(log.str()+"\n");
     }
     const double processingWall=std::chrono::duration<double>(std::chrono::steady_clock::now()-processingStarted).count();
+    DevTimeline::Mark("t_proc_end");
 
     if(lastPrefix){
         if(prefixCollected!=lastPrefix)
@@ -7895,6 +7899,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 <<" reuse_limit_MiB="<<reuse.limit/1048576.<<"\n";
         }
 
+        DevTimeline::Mark("t_write_begin");
         m_handler->WriteTotalMatricesToFile(m_resultDirName);
         m_handler->WriteMatricesToFile(m_resultDirName, m_incomingEnergy);
 
@@ -7906,8 +7911,10 @@ void TracerPOTotal::TraceWeightedOrientations(
             std::swap(handlerPO->M, handlerPO->M_noshadow);
         }
 
+        DevTimeline::Mark("t_stats_begin");
         OutputStatisticsPO(timer, nOrient, m_resultDirName);
     }
+    DevTimeline::Mark("t_end");
 }
 
 double TracerPOTotal::TraceFromSobolVariablePhi(int nOrient, double betaSym,
