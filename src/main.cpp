@@ -1807,7 +1807,10 @@ int RunCalculation(int argc, const char* argv[])
         persistentWorker, explicitCache, explicitCache ? args.GetIntValue("trace_cache_mb") : 0,
         resources.ramAvailableKb, hostBudget != nullptr, hostBudget ? std::atoll(hostBudget) : 0,
         traceBufferPool);
-    const long long cacheMb = cacheLimits.hostMiB;
+    // MBSDEV_TRACE_CACHE_MIB: development measurement of the host prepared-beam
+    // cache size only (no MBS_ prefix: not in run signatures).
+    const char* devCacheMib = std::getenv("MBSDEV_TRACE_CACHE_MIB");
+    const long long cacheMb = devCacheMib ? std::atoll(devCacheMib) : cacheLimits.hostMiB;
     PreparedReuse::Configure(size_t(cacheMb) * 1024 * 1024);
 #ifdef USE_CUDA
     GpuConvexQueue::SetCacheLimit(size_t(cacheLimits.gpuRawMiB) * 1024 * 1024);

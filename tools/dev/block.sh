@@ -86,6 +86,13 @@ case "$block" in
             --symmetry 1 1 --threads "$threads" --close --haar-alpha --profile-phases --no-text-reports)
     args=("${shape[@]}" --backend cuda --cutoff-profile off --max-reflections 8 --paired-depth 6
           --sobol-seed "$n" 41 --theta-grid-file "$dir/theta181.csv" --phi-points 32) ;;
+  # Production request of the README column fullauto run (col5_e05): depth 10 paired with 8,
+  # balanced pruning, phi 16. The analytic-control files of the real request are left out
+  # (they act after tracing and preparation).
+  col5_prod)
+    n="${MBS_BLOCK_N:-2048}"
+    args=(--particle 1 5 2 --backend cuda --cutoff-profile balanced --max-reflections 10 --paired-depth 8
+          --sobol-seed "$n" 11 --theta-grid-file "$dir/theta181.csv" --phi-points 16) ;;
   *) echo "unknown block $block" >&2; exit 2 ;;
 esac
 

@@ -7861,6 +7861,16 @@ void TracerPOTotal::TraceWeightedOrientations(
                 << "beam_preparation\t" << prepareCpuSeconds << "\tsummed_cpu_wall\n";
             profile.flush();if(!profile)throw std::runtime_error("cannot write phase timings");
         }
+        // Development profiling only (see MBSDEV_COMMAND_LOG in FullAutoWorkers.inc).
+        if(const char* devLog=getenv("MBSDEV_COMMAND_LOG")){
+            const auto& reuse=PreparedReuse::Cache();
+            std::ofstream dev(devLog,std::ios::app);dev<<std::setprecision(6)
+                <<"#WORKER "<<m_resultDirName<<" orientations="<<nOrient<<" trace_prepare_s="<<phase1_total
+                <<" diffraction_s="<<phase2_total<<" rotation_cpu_s="<<rotationCpuSeconds<<" trace_cpu_s="<<traceCpuSeconds
+                <<" prepare_cpu_s="<<prepareCpuSeconds<<" reuse_key="<<(m_preparedReuseKey.empty()?0:1)
+                <<" reuse_hits="<<reuse.hits<<" reuse_misses="<<reuse.misses<<" reuse_entries="<<reuse.entries.size()<<" reuse_MiB="<<reuse.bytes/1048576.
+                <<" reuse_limit_MiB="<<reuse.limit/1048576.<<"\n";
+        }
 
         m_handler->WriteTotalMatricesToFile(m_resultDirName);
         m_handler->WriteMatricesToFile(m_resultDirName, m_incomingEnergy);

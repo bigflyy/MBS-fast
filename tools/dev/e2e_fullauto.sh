@@ -20,6 +20,9 @@ case "$name" in
   col2_e05)  args=(--particle 1 2 1 --fullauto 0.05) ;;
   # README example at a looser target.
   col5_e05)  args=(--particle 1 5 2 --fullauto 0.05) ;;
+  # Same with the azimuth count and depth that col5_e05 selects (phi 16, depth 10) fixed:
+  # the timing-driven phi and depth choices cannot change the work between builds.
+  col5_e05_fixed) args=(--particle 1 5 2 --fullauto 0.05 --phi-points 16 --max-reflections 10) ;;
   # Larger column, backward cone (the GPU use case of the README, scaled down).
   col20_back_e05) args=(--particle 1 20 10 --fullauto 0.05 --fullauto-theta-range 170 180) ;;
   *) echo "unknown case $name" >&2; exit 2 ;;

@@ -126,6 +126,9 @@ void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::str
         AtomicFileBatch launchFiles(j.folder);
         std::string command=exe+"\n";for(const auto& v:commands[index])command+=v+"\n";
         Atomic(j.folder+"/command.args",command);
+        // MBSDEV_COMMAND_LOG=FILE appends every worker command for replay and
+        // profiling; it changes no decision (no MBS_ prefix: not in run signatures).
+        if(const char* devLog=getenv("MBSDEV_COMMAND_LOG")){std::ofstream dev(devLog,std::ios::app);dev<<"#COMMAND "<<j.folder<<"\n"<<command<<"#END\n";}
         if(!services[slot]){
             int sockets[2];Require(socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,sockets)==0,"cannot create worker channel");
             pid_t pid=fork();if(pid<0){close(sockets[0]);close(sockets[1]);Require(false,"cannot fork persistent worker");}
