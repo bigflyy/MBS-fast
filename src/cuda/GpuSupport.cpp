@@ -218,6 +218,38 @@ bool QueryVisibleGpuMemory(int device,long long& freeBytes,long long& totalBytes
 #endif
 }
 
+// Same as QueryVisibleGpuMemory, for a process that holds no CUDA state yet
+// (the fullauto controller before it starts workers): reading free memory
+// creates a CUDA context, which would otherwise keep a few hundred MiB of the
+// card for the whole run, and on an exclusive-process GPU would lock the
+// workers out. The context is destroyed again here. The previous device is
+// not selected again: since CUDA 12 cudaSetDevice creates that device's
+// context at once.
+bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& totalBytes,std::string& error){
+#ifndef USE_CUDA
+    (void)device;freeBytes=totalBytes=0;error="CUDA support is not compiled";return false;
+#else
+    const auto selected=cudaSetDevice(device);
+    if(selected!=cudaSuccess){error=cudaGetErrorString(selected);return false;}
+    size_t freeValue=0,totalValue=0;const auto result=cudaMemGetInfo(&freeValue,&totalValue);
+    cudaDeviceReset();
+    if(result!=cudaSuccess){error=cudaGetErrorString(result);return false;}
+    freeBytes=freeValue;totalBytes=totalValue;error.clear();return true;
+#endif
+}
+
+// True when several processes may use the device at once (the default compute
+// mode). Exclusive-process and prohibited modes refuse a second worker. Reads a
+// device attribute only, so no CUDA context is created.
+bool VisibleGpuAllowsSharedProcesses(int device){
+#ifndef USE_CUDA
+    (void)device;return false;
+#else
+    int mode=-1;
+    return cudaDeviceGetAttribute(&mode,cudaDevAttrComputeMode,device)==cudaSuccess&&mode==cudaComputeModeDefault;
+#endif
+}
+
 std::string FormatGpuInfo(const GpuDeviceInfo &info)
 {
     std::ostringstream out;
