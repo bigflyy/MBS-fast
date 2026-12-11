@@ -160,6 +160,39 @@ saved little CPU beyond the OpenMP change and no wall time. Caching the analytic
 (about 1 s per run) and the controller's round validation were left alone: the first is numerically sensitive,
 the second is integrity checking by design.
 
+### Fourth session (2026-12-11 afternoon): same-time baseline, two GPU workers, clipping
+
+Automatic command above, five interleaved rounds (`tools/dev/f10_job3.sh`, `f10_job5.sh`; busy PC with other
+projects' jobs; `eval5.sh` runs every variant once per round):
+
+| Variant | Runs | Median |
+|---|---|---:|
+| upstream double-single (`~/mbs/ref`, b7bccc0), `--threads 4` | 177, 118, 125, 120, 117 s | 120 s |
+| this branch (1ba5976), `--threads 4` | 117, 68, 75, 51, 51 s | 68 s |
+| this branch, no `--threads` (fullauto picks 8 for one worker), 2 rounds | 100, 82 s | 91 s |
+| this branch, `--fullauto-gpu-workers 2 --fullauto-dispatch-threads 4` | 66, 44, 106, 41, 38 s | 44 s |
+
+Answers: branch runs agree with each other to 2-3e-8 of M11 when they take the same path (two runs took the other
+known sampling path, 6.5e-3 and 1.2e-2 away, inside the target); upstream double-single differs by 5e-6, its kernel
+error. The earlier "219 s" for upstream double-single was one run of the first night and is not reproduced in
+same-time rounds; the fair factor is 1.7-2.3x for one worker and about 2.7x with two.
+
+Fixed command (phi 16, depth 10), 3 rounds: one worker 4 threads 25.1 s, one worker 8 threads 26.6 s, two
+workers 24.4 s. Two workers help the automatic run, whose many small calibration requests leave the GPU idle,
+and hardly the fixed run; more threads in one worker help neither. So whole runs are limited by per-request serial
+work, not by tracing throughput.
+
+Clipping side test (plan task F10): the hot loop of `Scattering::Intersect` (perf annotate) is
+`PreparedClippingEdge::Contains`. Computing its side value as q.(normal x edge) with the cross product prepared
+per edge, and falling back to the old expression within 1/16 of the 2^-40 tolerance limit (so every decision is
+the old one), passed the unit test extended with 720 thousand points at the tolerance limit. Interleaved blocks:
+col5_prod trace CPU 1.39 -> 1.12 s in one 6-round job on a loaded PC, no change in two others (0.78 vs 0.81 s,
+2.63 vs 2.71 s); droxtal no change. Dropped (`tools/dev/f10_side_test_dropped.patch`). A lesson for later
+changes in this header: both the plain and the guarded form moved FP64 block outputs by the same 1.4e-13 to 4e-12
+of M11 (noise floor 4e-16; a rebuild with the committed header matched the reference to 4e-16), so the cause was
+not the side decisions but how the compiler contracted the surrounding inlined clipping arithmetic into FMAs. FP64
+"equal to rounding" checks catch this; unit tests of the decisions alone do not.
+
 ### Production blocks (single worker requests copied from real runs, replayed)
 
 Kernel time, RTX 4070 Laptop:
@@ -206,17 +239,24 @@ are within 5e-8 to 8e-6 for both.
   (change 4) it overlaps CPU tracing with GPU diffraction: median 83 s -> 68 s on the README column, 4-24% with
   phi and depth fixed, less host memory than before. Builds of the previous branch head and of upstream should
   still be given `--orientation-pipeline` by hand.
+- **On an 8-core machine, try two GPU workers**: `--fullauto-gpu-workers 2 --fullauto-dispatch-threads 4`
+  without `--threads` (workers x threads must not exceed the physical cores). Median 44 s vs 68 s on the automatic
+  README run here, answers equal within 3e-8 of M11. Each worker holds its own GPU buffers, so check GPU memory
+  for large particles first.
 - **For reproducible timings, fix phi and depth** (`--phi-points`, `--max-reflections`) once a first run has
   chosen them: fullauto's automatic depth and phi choices use single request timings and can change between
-  identical runs on a busy machine, with or without these changes.
+  identical runs on a busy machine, with or without these changes. A fixed depth also changes the error budget:
+  the automatic depth search reserves a quarter of the target for the depth error (`FullAuto.cpp` line 1296), and
+  with `--max-reflections` given that quarter goes to sampling, so the fixed run needs fewer orientations. Compare
+  fixed runs with fixed runs only.
 - A resumed run must use the same binary: the fused kernel reports `vertex-phase-fused` in `--version`, so
   checkpoints of older double-single or reduced builds are not bridged to it.
 
 ## Not done
 
 - The resident GPU tracer (`--po-trace-backend resident`) still runs two passes for paired requests.
-- CPU ray tracing still sets the pace with 4 threads: in the pipelined runs the GPU waits for prepared beams for
-  part of every request. Measured and rejected: a larger prepared-beam reuse cache (one prepared orientation of the
+- CPU ray tracing runs alongside the GPU inside each request, but whole runs did not get faster with 8 tracing
+  threads instead of 4 (fourth session); per-request serial work limits them, which two GPU workers overlap. Measured and rejected: a larger prepared-beam reuse cache (one prepared orientation of the
   README column at depth 10-12 is about 360 KB; an 8 GB cache made preparation 3x slower and would also make
   repeated phi candidates look cheaper than they are). Not tried: resident GPU tracing with analytic controls
   (fullauto's trace tuning skips GPU tracing whenever analytic controls are on), copy-free lower-depth beam
@@ -237,4 +277,6 @@ fullauto run spent its time; `MBSDEV_LOG_ALL=1` keeps every worker event in the 
 `perf_block.sh` and `perf_e2e.sh` (perf profiles of a replayed request or a whole run), `eval4.sh` (whole runs of
 two builds, alternating), `probes.sh` (builds and runs repository probe tests). Third session: `gaps.py` (controller pauses and worker time
 outside processing, from the history log), `MBSDEV_TIMELINE=FILE` with `timeline.py` (time between fixed points
-of every worker request), `eval5.sh` (alternating whole runs of several build and environment variants).
+of every worker request), `eval5.sh` (alternating whole runs of several build and environment variants). Fourth
+session: `f10_job*.sh` (the queue jobs behind the fourth-session numbers), `MBS_E2E_THREADS=auto` in
+`e2e_fullauto.sh` (leave `--threads` out, as two GPU workers require).
