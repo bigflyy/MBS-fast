@@ -1221,7 +1221,12 @@ struct Engine {
         coherent=!go&&!args.IsCatched("incoh");
         nonconvexGeometry=nonconvex;depthSharing=DepthSharingRequested();
         fixedPhi=args.IsCatched("nphi")?args.GetIntValue("nphi"):(args.IsCatched("grid")?args.GetIntValue("grid",args.GetArgNumber("grid")-2):0);
-        fixedPipeline=args.IsCatched("orientation_pipeline");kernel.pipeline=fixedPipeline;
+        // CUDA PO starts from the orientation pipeline (CPU tracing overlaps GPU
+        // diffraction; its two host packets share the same memory budget).
+        // Kernel calibration still times the plain layout and can select it;
+        // when its soft budget ends early the default is kept, so the default
+        // is what most short runs use. A resumed run restores its saved layout.
+        fixedPipeline=args.IsCatched("orientation_pipeline");kernel.pipeline=fixedPipeline||(config.useGpu&&!go);
         if(const char* v=getenv("MBS_GPU_BLOCK")){int n=std::atoi(v);Require(std::string(v)==std::to_string(n)&&(n==64||n==128||n==256),"MBS_GPU_BLOCK must be 64, 128 or 256");kernel.block=n;fixedBlock=true;}
         if(const char* v=getenv("MBS_GPU_WARP_BEAMS")){Require(std::string(v)=="0"||std::string(v)=="1","MBS_GPU_WARP_BEAMS must be 0 or 1");kernel.warp=std::string(v)=="1"?"warp":"thread";fixedWarp=true;}
         if(args.IsCatched("analytic_mean_cache"))requestedMeanCache=args.GetStringValue("analytic_mean_cache");
@@ -1870,9 +1875,15 @@ struct Engine {
         return FullAutoScheduling::ShortPacketCandidate(rows,false);
 #endif
     }
+    // Pipeline workers now cap every packet at 1/8 of the request themselves
+    // (TracerPOTotal.cpp, "Overlap needs several packets per request"). The
+    // narrow-packet trial below validates on 2048-orientation pilots, where that
+    // cap (256) is already below both candidate sizes (512/1024): its baseline
+    // and candidate would run identical packets, so it could only add work.
+    static constexpr bool WorkerCapsPipelinePackets=true;
     int ShortPacketChunk(const Job& job)const{
         const int cap=ShortPacketCandidate(job.inputAngles.size());
-        if(shortPacketVerifying||shortPacketPolicy=="off"||!config.useGpu||go||!kernel.pipeline||resourcePolicy!="auto"||!FullAutoScheduling::ShortPacket(job.inputAngles.size(),job.phi,job.count,workerChunk,args.IsCatched("chunk"),cap))return 0;
+        if(WorkerCapsPipelinePackets||shortPacketVerifying||shortPacketPolicy=="off"||!config.useGpu||go||!kernel.pipeline||resourcePolicy!="auto"||!FullAutoScheduling::ShortPacket(job.inputAngles.size(),job.phi,job.count,workerChunk,args.IsCatched("chunk"),cap))return 0;
         return cap; // cap the adaptive memory chunk; never bypass its memory guard
     }
     static double PacketIntegralDifference(const std::string& first,const std::string& second){

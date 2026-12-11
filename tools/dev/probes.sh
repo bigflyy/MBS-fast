@@ -11,7 +11,7 @@ rsync -a --delete --exclude .git --exclude 'bin/' --exclude 'build/' --exclude '
       --exclude 'tests/.adaptive/' --exclude '*.o' --exclude '*.d' "$here"/ "$dest"/
 cd "$dest"
 start=$(date +%s)
-make -j"$jobs" bin/fullauto_preparation_probe bin/fullauto_short_packet_probe > probes_build.log 2>&1 \
+make -j"$jobs" bin/fullauto_preparation_probe > probes_build.log 2>&1 \
   || { tail -40 probes_build.log; exit 1; }
 echo "PROBES_BUILT seconds=$(( $(date +%s) - start ))"
 rm -rf /tmp/mbs_prep_probe
