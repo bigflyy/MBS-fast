@@ -39,8 +39,20 @@ runs; fullauto's statistics and decisions were left alone.
    the same pass as the upper depth (same terms, same order); the extinction values are bit-identical to the
    old separate pass in both FP64 and double-single.
 
+7. **Idle OpenMP threads of CUDA workers sleep** (`OMP_WAIT_POLICY=PASSIVE` in the worker environment, unless
+   the user set it). A whole-run perf profile showed the three idle OpenMP threads of a CUDA worker spinning
+   about 14 s each in a 67 s run, a third of all worker CPU, while the pipeline's own tracing threads did the
+   work. Set in the forked worker only: run signatures, checkpoints and results are unchanged.
+8. **Paired depth: lower-depth beam lists without copies.** The lower-depth list of a paired request was a copy
+   of the prepared upper beams up to the lower depth, unused whenever the shared pass of change 3 ran. It is
+   now filled only before a separate lower pass (a CUDA batch the paired kernel declines, forced two passes, the
+   hybrid producer); requests in which no shared pass can run still copy during the parallel preparation.
+9. **CUDA device properties cached per process.** A persistent worker re-read every device's properties on
+   each request; the GPU check now costs about 0.16 ms per request after the first.
+
 Switches to get the old behaviour back: `make -C gpu float_ds_legacy` (previous double-single arithmetic, own
-binary name), `MBS_PO_PAIRED_SEPARATE=1` (two passes for paired requests). There is no switch to force the plain
+binary name), `MBS_PO_PAIRED_SEPARATE=1` (two passes for paired requests), `MBS_PO_PAIRED_EAGER_COPY=1` (copy the lower-depth
+lists during preparation), `OMP_WAIT_POLICY=ACTIVE` (spinning OpenMP threads in CUDA workers). There is no switch to force the plain
 layout in fullauto; calibration picks it when its time budget allows the comparison and the plain layout is at
 least 3% faster.
 
@@ -105,6 +117,48 @@ ratio 1.3 against 1.6 for the head; the ranges overlap), so a noisy timing can f
 easily. The decision rules themselves are unchanged. Fixing phi and depth on the command line removes the
 depth and phi flips; in the fixed runs above both programs still produced one of two slightly different
 results (186 or 187 requests, 2.7e-3 of M11 apart; 1.7e-7 within one outcome).
+
+### Changes 7-9 (third session, 2026-12-11 morning)
+
+"Head" is 9b158ae (changes 1-6, built from a clean export), "new" adds changes 7-9. Runs alternated head, new.
+
+Where the remaining time of a whole run goes (head, automatic command above, 67 s; `tools/dev/perf_e2e.sh`,
+`tools/dev/gaps.py`, `MBSDEV_TIMELINE` marks with `tools/dev/timeline.py`): worker time outside processing 6 s,
+about 11 ms per request spread over ten steps of 0.3-3 ms each (start-up, analytic control setup, output,
+statistics, memory trim); controller pauses between rounds 4 s, mostly integrity checks of stored results (the
+controller's main thread used 2.6 s of CPU in the whole run). CPU: about 40% of all samples were threads
+waiting by spinning (the worker's main thread in the CUDA driver, its OpenMP threads in libgomp).
+
+Same command with phi and depth fixed (equal work, 187 identical requests in every run):
+
+| Session | PC | head wall (CPU) | new wall (CPU) |
+|---|---|---:|---:|
+| 4 rounds, OpenMP and copy-free separated | moderately busy | 22.3 s (82 s) | 19.3 s (43 s) |
+| 5 rounds | busy | 33.0 s (129 s) | 26.7 s (63 s) |
+| 3 rounds | quiet | 19.2 s (63 s) | 19.0 s (40 s) |
+
+In the separating rounds, head with only `OMP_WAIT_POLICY=PASSIVE` took 20.8 s (46 s CPU), and new with the old
+eager copy 18.7 s (41 s CPU): the OpenMP change gives the gain; change 8 is not visible in whole runs. The wall
+time gain depends on what else runs on the machine: none on an idle laptop, 13-19% while other jobs ran; CPU
+use drops by 40-55% in every case, which leaves cores to other work.
+
+Automatic command (busy PC, 3 rounds): head 84.7, 59.5, 80.8 s (median 80.8 s, CPU 308 s); new 53.7, 48.4,
+53.8 s (median 53.7 s, CPU 132 s). All six runs converged at depth 10 with combined_error95 0.0454.
+
+Change 8 on replayed blocks, same binary with and without `MBS_PO_PAIRED_EAGER_COPY=1`: preparation CPU of the
+README column's paired production block (depths 10/8, 2048 orientations) 1.24 -> 0.95 s, ka=107 column (18/16)
+0.29 -> 0.22 s, ka=40 plate (14/12) 1.26 -> 1.03 s. FP64 outputs equal within 3e-16 of M11 (a droxtal, whose
+batches all fall back to the separate pass, 2.5e-16; the CPU plate block 1e-15).
+
+FP64 check of changes 7-9: the fixed command on the FP64 build, previous branch vs new, agrees to 4.3e-16 of
+M11. Double-single vs FP64 on the blocks is unchanged (6.4e-7 column, 4.2e-7 plate, 2.1e-6 droxtal). The
+double-single whole runs with fixed phi and depth end in one of two sampling outcomes 2.7e-3 of M11 apart (head
+and new alike); the one that matches the FP64 run's path agrees with it to 2.7e-7.
+
+Not changed, after measuring: CUDA blocking synchronisation (`MBSDEV_GPU_SYNC=blocking`, a development switch)
+saved little CPU beyond the OpenMP change and no wall time. Caching the analytic facet control between requests
+(about 1 s per run) and the controller's round validation were left alone: the first is numerically sensitive,
+the second is integrity checking by design.
 
 ### Production blocks (single worker requests copied from real runs, replayed)
 
@@ -181,4 +235,6 @@ are within 5e-8 to 8e-6 for both.
 fullauto run spent its time; `MBSDEV_LOG_ALL=1` keeps every worker event in the history log). Second session:
 `cmdlog_run.sh` (`MBSDEV_COMMAND_LOG`: every worker command with its trace/preparation CPU and cache counters),
 `perf_block.sh` and `perf_e2e.sh` (perf profiles of a replayed request or a whole run), `eval4.sh` (whole runs of
-two builds, alternating), `probes.sh` (builds and runs repository probe tests).
+two builds, alternating), `probes.sh` (builds and runs repository probe tests). Third session: `gaps.py` (controller pauses and worker time
+outside processing, from the history log), `MBSDEV_TIMELINE=FILE` with `timeline.py` (time between fixed points
+of every worker request), `eval5.sh` (alternating whole runs of several build and environment variants).
