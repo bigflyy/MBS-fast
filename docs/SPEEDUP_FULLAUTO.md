@@ -182,6 +182,12 @@ workers 24.4 s. Two workers help the automatic run, whose many small calibration
 and hardly the fixed run; more threads in one worker help neither. So whole runs are limited by per-request serial
 work, not by tracing throughput.
 
+Where a whole automatic run's worker time goes (`tools/dev/history_profile.py`, stages by first event, one-worker
+branch runs of the rounds above, 46-48 s worker time in 51-53 s runs): phi selection 22-23 s (142-150 requests,
+each phi candidate retraces the same orientations), production 11-12 s (152 requests), theta pilot 4.6 s, depth
+search 3.6 s, startup tuning 3.4-4.5 s. Upstream double-single: phi selection 62 of 116 s. Choosing phi is the
+largest remaining cost of a run of this size.
+
 Clipping side test (plan task F10): the hot loop of `Scattering::Intersect` (perf annotate) is
 `PreparedClippingEdge::Contains`. Computing its side value as q.(normal x edge) with the cross product prepared
 per edge, and falling back to the old expression within 1/16 of the 2^-40 tolerance limit (so every decision is
