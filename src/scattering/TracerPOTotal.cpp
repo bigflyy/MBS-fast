@@ -7519,9 +7519,24 @@ void TracerPOTotal::TraceWeightedOrientations(
             {std::lock_guard<std::mutex> lock(mutex);stop=true;condition.notify_all();}
             producer.get();
         };
+        // Overlap needs several packets per request. A persistent worker
+        // remembers its memory profile and would otherwise prepare a request
+        // as one or two large packets, so the GPU waits for almost all of the
+        // tracing. Cap a packet at about 1/8 of the request, but keep at least
+        // 32 orientations per GPU batch. The memory bound still applies.
+        // MBSDEV_PIPELINE_PACKETS / MBSDEV_PIPELINE_MIN_CHUNK: development
+        // tuning only (no MBS_ prefix: not in run signatures); 1 packet
+        // restores the uncapped packets.
+        const int overlapPackets=EnvInt("MBSDEV_PIPELINE_PACKETS",8);
+        const int overlapMinimum=EnvInt("MBSDEV_PIPELINE_MIN_CHUNK",32);
+        const int overlapCap=std::max(overlapMinimum,(myEnd-myStart+overlapPackets-1)/overlapPackets);
+        const auto pipelineChunk=[&](int remaining,long long occupied=0)
+        {
+            return std::min(memoryChunks.Next(remaining,occupied),overlapCap);
+        };
         try
         {
-            int nextStart=myStart;const int initial=prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart));
+            int nextStart=myStart;const int initial=prefixBoundedChunk(nextStart,pipelineChunk(myEnd-nextStart));
             request(nextStart,initial);nextStart+=initial;
             double initialWait = 0.0, consumerSeconds = 0.0;
             size_t consumerPackets = 0;
@@ -7545,7 +7560,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 const long long occupied = accountPreparedBlock(*block, waitingForTrace);
                 const bool more=nextStart<myEnd;
                 const bool orderedFacet = more && orderedResidentFacet;
-                const int nextSize = more ? prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart,occupied)) : 0;
+                const int nextSize = more ? prefixBoundedChunk(nextStart,pipelineChunk(myEnd-nextStart,occupied)) : 0;
                 if(more && !orderedFacet)
                 {
                     request(nextStart,nextSize);nextStart+=nextSize;
