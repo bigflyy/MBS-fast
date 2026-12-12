@@ -72,6 +72,18 @@ runs; fullauto's statistics and decisions were left alone.
    rounding; only its price comes from 2 timed requests instead of 8. Design and checks:
    `docs/PHI_SHARED_REQUEST.md`.
 
+12. **Rows that need more samples grow together** (eighth session). A theta row that grows to 512
+   orientations per seed switches to the cutoff-corrected estimator (pruned "balanced" child plus a small
+   unpruned correction). The first time that happens at a depth pair, the scheduling forecast had no timing for
+   a balanced child there, so the round was "unpriced", and an unpriced round grows only one row and times it.
+   On the README column three backward rows (177.9, 178.9 and 180 deg) all failed the prefix-stability check
+   in the same round, yet were grown in three separate rounds, each re-tracing 8 x 512 orientations; FP64 runs
+   spent 12 such rounds. The forecast now prices a balanced child from the unpruned physical command at the same
+   depths, an upper bound because pruning only removes beams (only when balanced correction is on, which
+   implies an unpruned physical command; `FullAutoWork.inc`). The accuracy checks are unchanged; which rows grow
+   in which round changes, so the final answer is another valid sampling path (6.5e-5 of M11 from the old one
+   on the README column, where one row now ends with 256 instead of 512 orientations at one level).
+
 Switches to get the old behaviour back: `make -C gpu float_ds_legacy` (previous double-single arithmetic, own
 binary name), `MBS_PO_PAIRED_SEPARATE=1` (two passes for paired requests), `MBS_PO_PAIRED_EAGER_COPY=1` (copy the lower-depth
 lists during preparation), `OMP_WAIT_POLICY=ACTIVE` (spinning OpenMP threads in CUDA workers), `--fullauto-gpu-workers 1` (one worker per
@@ -273,6 +285,28 @@ Every candidate scored by both paths has the same validation statistics: FP64 wi
 within 4.8e-7. The price from two timed requests is noisier than from eight: one FP64 run chose phi 16 instead of
 4 at the first calibration (phi 4 timed 2.43 s against 1.90 s in the other runs) and took another path, within
 the target.
+
+### Eighth session (2026-12-13): where the GPU waits, rows growing together (change 12)
+
+GPU busy share sampled with `nvidia-smi` every 100 ms during two whole runs of the README column
+(`tools/dev/t_job1.sh`, `gpu_busy.py`): 59-63% of a 38 s run. Phi selection and depth search 70-75%, theta pilot
+87-93%, production only 34-40%. Production had 3.8 s with no request running (controller work between rounds) and
+spent half its worker time on three single-row rounds (change 12). If the GPU never waited, the same work would
+take about 21 s.
+
+Change 12, same command, previous build against new, two GPU workers (`tools/dev/t_job3.sh`):
+
+| | Previous build | Change 12 |
+|---|---|---|
+| Double-single, 5 interleaved rounds | 36.2, 35.3, 34.6, 35.2, 32.1 s (median 35.2) | 32.5, 28.5, 30.9, 30.7, 31.2 s (median 30.9) |
+| Production rounds / requests (double-single) | 6 / 363 | 4 / 315 |
+| FP64, one run each | 207.8 s, 18 rounds, 691 requests | 194.6 s, 8 rounds, 523 requests |
+
+12% less wall time at the median, faster in all 5 rounds. Both builds made the same decisions until the first
+row reached the correction threshold; from there the previous build grew one row per round (FP64: 22 s of
+rounds), the new one all of them at once (6 s). The new answers repeat each other to 1e-8 (double-single GPU
+spread) and differ from the previous build's by 6.5e-5 of M11, in FP64 and double-single alike: a different
+sampling path, far inside the 5% target. The previous build's runs also agree with each other to 5e-8.
 
 ### Production blocks (single worker requests copied from real runs, replayed)
 
