@@ -308,6 +308,10 @@ rounds), the new one all of them at once (6 s). The new answers repeat each othe
 spread) and differ from the previous build's by 6.5e-5 of M11, in FP64 and double-single alike: a different
 sampling path, far inside the 5% target. The previous build's runs also agree with each other to 5e-8.
 
+After change 12 the GPU is still busy 63% of a run (`t_job4.sh`), but the idle time is spread thin: four GPU
+workers with 2 threads each instead of two with 4 gave 31.3 against 32.3 s median over 4 interleaved rounds, with
+26% more CPU time (`t_job5.sh`), inside the noise. The default stays at two workers.
+
 ### Production blocks (single worker requests copied from real runs, replayed)
 
 Kernel time, RTX 4070 Laptop:
