@@ -60,10 +60,23 @@ runs; fullauto's statistics and decisions were left alone.
    `gpu_workers_decision.json`) and repeated on resume and compatible resume. Every request is the same job
    either way; only its placement changes.
 
+11. **One worker request for all phi candidates** (sixth and seventh sessions). Choosing the azimuth count traced
+   the same 8 validation and up to 8 training scrambles again for each candidate (1, 2, 4, ..., 64): about half
+   of all worker time on the README column. The worker's azimuths are `p * 2pi/N` with no offset, so a smaller
+   power-of-two grid is every k-th point of a larger one. A new worker option `--phi-subrules N1,N2,...` makes
+   one request at the largest candidate also write each smaller rule's output from the same cells, equal to a
+   separate request at N up to rounding (FP64 within 1.1e-15 of M11, double-single within 9.8e-7). Fullauto
+   prices each candidate on two standalone requests of its own (validation scrambles 0 and 1, time x 4, the
+   owner's choice, as upstream's tiled rosette path does) and takes the other six validation scrambles and the
+   training scrambles from shared requests. Every candidate's data, fit and score are the same as before up to
+   rounding; only its price comes from 2 timed requests instead of 8. Design and checks:
+   `docs/PHI_SHARED_REQUEST.md`.
+
 Switches to get the old behaviour back: `make -C gpu float_ds_legacy` (previous double-single arithmetic, own
 binary name), `MBS_PO_PAIRED_SEPARATE=1` (two passes for paired requests), `MBS_PO_PAIRED_EAGER_COPY=1` (copy the lower-depth
 lists during preparation), `OMP_WAIT_POLICY=ACTIVE` (spinning OpenMP threads in CUDA workers), `--fullauto-gpu-workers 1` (one worker per
-GPU). There is no switch to force the plain
+GPU), `MBS_FULLAUTO_PHI_SHARED=0` (one request per phi candidate and scramble; a run keeps the setting it started
+with). There is no switch to force the plain
 layout in fullauto; calibration picks it when its time budget allows the comparison and the plain layout is at
 least 3% faster.
 
@@ -243,6 +256,24 @@ saved decision and recomputed nothing; a droxtal kept one worker. Droxtal timing
 was inconclusive: every variant, forced two workers included, exceeded 15 minutes. Not run: compatible resume
 and the restart after a depth promotion (both read the saved decision; checked by reading only).
 
+### Seventh session (2026-12-12): one request for all phi candidates (change 11)
+
+Same automatic command (README column at 5%), one binary, the new default against `MBS_FULLAUTO_PHI_SHARED=0`,
+two GPU workers, 5 interleaved rounds on the laptop (`tools/dev/h_job8.sh`):
+
+| | One request per candidate | Shared requests (change 11) |
+|---|---|---|
+| Whole run, double-single | 48.2, 44.0, 42.3, 43.3, 46.8 s (median 44.0) | 48.8, 36.0, 34.5, 40.0, 35.5 s (median 36.0) |
+| Worker time choosing phi | 37.7-48.2 s, 142-150 requests | 17.4-24.4 s, 62-70 requests |
+| Requests in the run | 417-425 | 355-363 |
+
+18% less wall time at the median, faster in 4 of 5 rounds (the first round equal). FP64, one run each: 273.8 ->
+254.9 s, phi selection worker time 268 -> 122 s, and the final answer equal to 5.0e-16 of M11 (same decisions).
+Every candidate scored by both paths has the same validation statistics: FP64 within 3.2e-15, double-single
+within 4.8e-7. The price from two timed requests is noisier than from eight: one FP64 run chose phi 16 instead of
+4 at the first calibration (phi 4 timed 2.43 s against 1.90 s in the other runs) and took another path, within
+the target.
+
 ### Production blocks (single worker requests copied from real runs, replayed)
 
 Kernel time, RTX 4070 Laptop:
@@ -293,6 +324,8 @@ are within 5e-8 to 8e-6 for both.
   them; any thread option keeps one worker. `gpu_workers_decision.json` in the result folder says what was chosen
   and why. Give `--fullauto-gpu-workers 1` on a GPU that other jobs also use: the rule checks free memory at the
   start, not later load.
+- **Phi selection shares its requests by default** (change 11). `calibration.json` says `shared_phi_request`;
+  the history log has `shared_phi_calibration` and `shared_phi_training` lines with the prices used.
 - **For reproducible timings, fix phi and depth** (`--phi-points`, `--max-reflections`) once a first run has
   chosen them: fullauto's automatic depth and phi choices use single request timings and can change between
   identical runs on a busy machine, with or without these changes. A fixed depth also changes the error budget:

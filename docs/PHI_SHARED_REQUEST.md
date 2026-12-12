@@ -64,7 +64,8 @@ candidates (1, 2, 4, ..., 64) traces the same 8 training and 8 validation scramb
   - Each subrule also needs its own `result_integrals.tsv`, which the completion receipt hashes.
 - Gain estimate corrected: the score floor already skips training for screened candidates, and 30-40 of the
   measured requests (pilot refinement, raw-phi checks, a second calibration after a mirror check, working
-  rechecks) are not touched. Phi selection 22 s -> about 10-14 s on the README run, to be measured.
+  rechecks) are not touched. Phi selection 22 s -> about 10-14 s on the README run, to be measured. (Measured
+  2026-12-12: see "Whole runs, measured".)
 
 ## Worker side, built and measured (2026-12-11, plan H2/H3)
 
@@ -113,6 +114,97 @@ candidates (1, 2, 4, ..., 64) traces the same 8 training and 8 validation scramb
   `ForecastFullGridCost`) could no longer reuse the calibration jobs of that phi and might send extra requests.
   H4 choice: in-memory splits (simple, as upstream's tiled path) if H5 shows few extra requests; otherwise
   cached split jobs.
+
+## Controller side, built (2026-12-12, plan H4)
+
+- Choice: in-memory splits, as upstream's tiled path does, not cached split jobs. Checked against the later users
+  of calibration jobs:
+  - The training and validation seeds (FullAuto.cpp line 71) are used only inside `Calibrate` and its helpers
+    (tiled and raw phi); production, depth search, theta pilot, mirror and tuning use their own seeds, and
+    `ExecuteCorrected` corrects production seeds only unless `phiCutoffPilot`. So `SameSampling`,
+    `SamplingCandidates` and `ForecastFullGridCost` meet calibration jobs only in a later `Calibrate`.
+  - A later `Calibrate` runs at another depth or mirror setting in practice. Measured on a branch-head README run
+    (gauto_gwdef_r1): the first calibration at depth 6 with 65 theta rows, the working recheck at depth 10 with 201
+    rows; nothing could be reused between them. A mirror recalibration flips `mirror`, which `SameSampling`
+    checks.
+  - Raw-phi reuse (`RememberRawPhi`) records validation jobs only when controls are on, and is read only when they
+    have been switched off (analytic fallback, an error path). Prepared tables skip it, as in the tiled path, so
+    the fallback's calibration runs its own requests.
+  - The shared requests are ordinary cached jobs (their command carries `--phi-subrules`), so a resume finds them
+    and splits them again from their verified files.
+- Code: `src/FullAutoSharedPhi.inc` (`CanSharePhi`, `BuildSharedPhi`, `SharedPhiBatch`, `SplitPhiSubrule`,
+  `SharedPhiTraining`), used by `Calibrate` when the tiled path and raw-phi reuse are not, and two or more
+  candidates are tried. Both fill the same `PhiPilotTable`. Order: one `DirectStage` batch at the largest
+  candidate with `--phi-subrules` for validation scrambles 2..7 (plus training 0..7 when every candidate is
+  fitted); then per candidate validation scrambles 0 and 1 as one standalone `Stage` (its own batch, so no timed
+  request runs beside a request at the largest candidate); then the split.
+- Price: the candidate's two standalone times x 4 (`standaloneSeconds`), as the tiled path, and its setup is the
+  larger setup of those two requests. The shared batch runs first because it builds the analytic mean cache, which
+  the first candidate's training did on the old path; with timing first, phi=1 was charged that one-off setup
+  (col2 run of job 4: score 0.254 on 0.215 s, the others about 0.001 setup). A split's `seconds` is the
+  candidate's time / 8 and its setup the timed setup, never those of the request at the largest candidate.
+- Training (review finding, 2026-12-12): without the score floor every candidate is fitted, so all training is
+  shared up front. With the floor (the default for coherent runs) training is planned when a candidate needs it
+  (`SharedPhiTraining`): the set that may still train is that candidate and every later one the floor cannot yet
+  rule out against the current best (all later ones before any score exists; a superset, since the best only
+  falls). One shared batch at the set's largest rule costs about that rule's standalone price; training alone
+  costs the candidate's price now and at least the cheapest other's later if any other trains. The batch is
+  shared only when it is not dearer than that. Which requests supply the scrambles changes; no decision does.
+  Measured why: up-front training lost one round of job 5 (a working recheck with 64 as the largest candidate ran
+  all training at 64: 14.2 s shared batch, 50.1 s run), and training the first candidate always alone (job 7)
+  cost about 4 s of median wall against up-front training (41.0 vs 37.1 s, old path 46.6 and 46.5 s).
+- Score floor log: `training_skipped` is true only when no training requests ran for that candidate;
+  `control_fit_skipped` is always true there.
+- Receipt: `CompleteNative` lists `result/phi_N/result.dat`, `result_integrals.tsv` and (with controls)
+  `result_analytic_facets.tsv` in `integral_outputs.fnv`; `SplitPhiSubrule` reads a rule only after checking it
+  is listed there with a matching hash. Memory mode: the staging estimate grows by one output set per rule.
+- Refused (old path, logged as `phi_shared_decision`): fixed phi, GO, cutoff-corrected phi pilots, worker options
+  the worker refuses with `--phi-subrules`, and trace backends other than cpu and resident (not checked with
+  subrules).
+- Switch: `MBS_FULLAUTO_PHI_SHARED=0`. A run keeps the setting it started with (`phi_shared_request_v1.txt`,
+  "1" or "0"); without that file the default is on, and off on a compatible resume (an older run). On adds the
+  fingerprint line `phi-shared-request-v1`; the variable itself is left out of the environment fingerprint, so
+  starting again with or without it does not refuse the resume (review finding: a compatible resume of a run
+  started by this binary was refused).
+- Dispatch never switches a subrule request to packet tracing (`PacketTracingCandidate`); that tracer was not
+  checked with subrules (review finding: calibration pilots of 8192+ orientations on 8 or fewer theta rows could
+  get it after `CanSharePhi`). Logs: `shared_phi_calibration`, `calibration.json` field `shared_phi_request`.
+- Reviewed by Codex (gpt-6.2-sol high; the budget check refused gpt-6.2-astra), 2026-12-12. Held and fixed: the
+  switch broke a compatible resume; the cold analytic setup was charged to the first timed candidate; dispatch could
+  give a subrule request packet tracing; `training_skipped` overstated; up-front training can cost more than the
+  old per-candidate training (all fixed as described above). Its idea of making the timing pair the only source of
+  a candidate's price is what the fix does. The comparison script now fails on no match or a missing statistic.
+
+## Whole runs, measured (2026-12-12, plan H5)
+
+RTX 4070 Laptop (busy shared PC), README column at 5% (`--particle 1 5 2 --fullauto 0.05`), two GPU workers by
+default, one binary (~/mbs/ph) with the shared path (default) against `MBS_FULLAUTO_PHI_SHARED=0`, rounds
+interleaved (tools/dev/eval5.sh). Final code = job 8 (tools/dev/h_job8.sh).
+
+| Build of the controller | Shared median wall | Old median wall | Phi selection, worker s (shared / old) | Requests |
+|---|---|---|---|---|
+| job 5: training up front, timing before the shared batch | 37.1 s (4 of 5 faster) | 46.5 s | 12.8-21.1 / 39.6-45.1 | 331 / 425 |
+| job 7: first candidate always trains alone | 41.0 s (4 of 5) | 46.6 s | 19.1-23.7 / 38.1-45.4 | 347 / 425 |
+| job 8 (final): training shared when priced cheaper | 36.0 s (4 of 5, r1 equal) | 44.0 s | 17.4-24.4 / 37.7-48.2 | 355-363 / 417-425 |
+
+- Final: whole run 44.0 -> 36.0 s median double-single (18% less); worker time in phi selection about halved.
+  Answers of all ten runs within 4.1e-8 of M11 of each other (same decisions).
+- Equality (data, not timing): every phi candidate scored by both paths on the same depth and grid has the same
+  validation statistics (`tools/dev/phi_stats_compare.py`): FP64 within 1.0e-15 to 3.2e-15 (jobs 6, 7, 8);
+  double-single within 2.7e-7 to 4.8e-7. FP64 whole runs with the same decisions: final answers equal to 5.0e-16
+  (job 6 shared vs old; job 7 shared vs job 6 old).
+- FP64 timing (one run each): 273.8 -> 254.9 s (job 6); phi selection worker time 268 -> 122 s.
+- Worker subrules on the GPU pipeline path (`--orientation-pipeline`, the CUDA default inside fullauto; job 5):
+  FP64 within 7.3e-15 of M11 (matrices 7.8e-16), double-single within 9.8e-7. CPU fullauto run (job 4) and a
+  resume of a stopped legacy-storage run (job 5: the second run sent no timing or shared requests and split the
+  14 shared requests from verified files) pass. CLI tests 271 pass.
+- Seen, and expected from the owner's pricing choice: the price from 2 timed requests is noisier. In job 8's FP64
+  run phi=4 timed 2.43 s against 1.90 s in the other runs, so phi=16 won at depth 6 (score 6.71 vs 6.91) and the
+  run took another path (answer 2% of M11 from job 6's, both within the 5% target).
+- Seen on the old path, not caused by this change: job 7's FP64 old-path run allocated more samples to its lower
+  levels than job 6's identical run ([8192, 1024, 2048] vs [8192, 512, 512] per seed), hovered just above the
+  target and stopped at the 32-round limit (exit 3). The multilevel allocation is timing-driven (docs/IDEAS.md,
+  "Decide from work units or robust rates").
 
 ## Expected gain and risks
 
