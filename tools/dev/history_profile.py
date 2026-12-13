@@ -4,7 +4,9 @@
 Reads OUT/fullauto_history.jsonl (one JSON event per line, written by the
 fullauto controller) and prints:
   - total elapsed time and the time spent inside worker requests,
-  - the same split per controller stage (a stage starts at each marker event),
+  - the same split per controller stage (a stage starts at each marker event;
+    stages can interleave, so each stage's wall time is the sum of the
+    intervals spent under its label),
   - worker totals: requests, orientations, trace and diffraction seconds.
 
 Usage: history_profile.py OUT_DIR [--events] [--jobs]
@@ -63,6 +65,8 @@ def main():
     stage_worker = defaultdict(float)
     stage_jobs = defaultdict(int)
     stage_orient = defaultdict(int)
+    stage_wall = defaultdict(float)
+    previous_time = 0.0
     starts = {}
     worker = dict(seconds=0.0, trace=0.0, diffraction=0.0, outside=0.0, setup=0.0,
                   requests=0, orientations=0, rows=0, checkpoint=0.0, callback=0.0)
@@ -73,6 +77,9 @@ def main():
         counts[name] += 1
         data = event.get("data", {}) or {}
         now = event["elapsed_seconds"]
+        # The interval up to this event belongs to the label that was current.
+        stage_wall[stage] += now - previous_time
+        previous_time = now
         if name in STAGE_MARKERS and STAGE_MARKERS[name] != stage:
             stage = STAGE_MARKERS[name]
         stage_first.setdefault(stage, now)
@@ -112,12 +119,13 @@ def main():
           % (worker["checkpoint"] + worker["callback"], worker["checkpoint"], worker["callback"]))
     print("not in a worker request  %10.2f s" % (total - worker["seconds"]))
     print()
-    print("%-24s %9s %9s %7s %12s" % ("stage (by first event)", "wall s", "worker s", "jobs", "orientations"))
-    names = list(stage_first)
-    for index, name in enumerate(names):
-        begin = stage_first[name]
-        end = stage_first[names[index + 1]] if index + 1 < len(names) else total
-        print("%-24s %9.2f %9.2f %7d %12d" % (name, end - begin, stage_worker[name], stage_jobs[name], stage_orient[name]))
+    # Before 2026-12-13 the wall column ran from a stage's first event to the
+    # next new stage's first event, which misplaced interleaved stages (4.2 s of
+    # phi selection showed up as "analytic controls" with no worker requests).
+    stage_wall[stage] += total - previous_time
+    print("%-24s %9s %9s %7s %12s" % ("stage (time under label)", "wall s", "worker s", "jobs", "orientations"))
+    for name in stage_first:
+        print("%-24s %9.2f %9.2f %7d %12d" % (name, stage_wall[name], stage_worker[name], stage_jobs[name], stage_orient[name]))
     if show_events:
         print()
         for name, count in sorted(counts.items(), key=lambda item: -item[1]):
