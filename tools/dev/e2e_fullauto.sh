@@ -31,6 +31,8 @@ case "$name" in
   # Built-in droxtal: many-facet particle, where fullauto may pick the packet-hybrid
   # GPU tracer (only tried with one worker per GPU).
   drox20_e10) args=(--particle 4 20 --fullauto 0.10) ;;
+  # Cube from the repository's examples, Dmax 5 um: another shape than the hexagonal columns.
+  cube5_e10) args=(--particle-file /mnt/c/MyProjects/RemoteProjects/mbs-fast-fullauto/examples/cube.particle --resize-dmax-um 5 --fullauto 0.10) ;;
   *) echo "unknown case $name" >&2; exit 2 ;;
 esac
 first=1
