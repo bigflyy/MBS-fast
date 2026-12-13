@@ -340,6 +340,12 @@ control weights equal to 3e-6, as close as the old runs' among themselves) and d
 5% target, still faster than any old run. On the small column col2_e10 the rule did not fire; its 9-12 s runs
 switch between two paths in old, new and switch-off runs alike.
 
+Final check against upstream in the same rounds (`tools/dev/r_job1.sh`, 2026-12-13 midday, other jobs running on
+the laptop, each program with its own defaults): upstream double-single 147.9, 152.3, 148.7 s (median 148.7 s, CPU
+534 s), this branch 34.9, 47.1, 38.7 s (median 38.7 s, CPU 153 s): 3.8x in wall time, 3.5x in CPU time. Two branch
+runs are within 6.5e-5 of M11 of upstream, one took another valid path (6.5e-3), as one upstream run did (3e-3).
+The owner stopped the speed-up here (the levers left are a few percent each); summary in REPORT_2026-12-11.md.
+
 ### Production blocks (single worker requests copied from real runs, replayed)
 
 Kernel time, RTX 4070 Laptop:
