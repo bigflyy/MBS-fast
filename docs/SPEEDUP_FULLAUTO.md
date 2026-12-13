@@ -84,11 +84,20 @@ runs; fullauto's statistics and decisions were left alone.
    in which round changes, so the final answer is another valid sampling path (6.5e-5 of M11 from the old one
    on the README column, where one row now ends with 256 instead of 512 orientations at one level).
 
+13. **Narrower phi re-check** (ninth session). After the depth is chosen, fullauto re-chooses phi at that depth
+   among previous, previous/2, previous*2 and the minimum (about 8.5 s of a 31 s README run). previous*2 is now
+   left out when the calibration just before ruled it out by its score floor: in 139 saved runs it came back
+   to win once, in a near tie, and doubling phi costs relatively more at the deeper depth. With it gone the
+   shared batch runs at previous phi instead of previous*2, one timing pair less, and the training of previous
+   also serves previous/2 and the minimum. It comes back if no kept candidate gives a resolved winner, and a
+   joined rosette keeps its tiled path. Only the startup re-check narrows; later re-calibrations search all
+   four. Design, data and review: `docs/PHI_SHARED_REQUEST.md`, "Narrower phi re-check".
+
 Switches to get the old behaviour back: `make -C gpu float_ds_legacy` (previous double-single arithmetic, own
 binary name), `MBS_PO_PAIRED_SEPARATE=1` (two passes for paired requests), `MBS_PO_PAIRED_EAGER_COPY=1` (copy the lower-depth
 lists during preparation), `OMP_WAIT_POLICY=ACTIVE` (spinning OpenMP threads in CUDA workers), `--fullauto-gpu-workers 1` (one worker per
 GPU), `MBS_FULLAUTO_PHI_SHARED=0` (one request per phi candidate and scramble; a run keeps the setting it started
-with). There is no switch to force the plain
+with), `MBS_FULLAUTO_PHI_RECHECK_NARROW=0` (all four candidates at the phi re-check; also kept per run). There is no switch to force the plain
 layout in fullauto; calibration picks it when its time budget allows the comparison and the plain layout is at
 least 3% faster.
 
@@ -311,6 +320,25 @@ sampling path, far inside the 5% target. The previous build's runs also agree wi
 After change 12 the GPU is still busy 63% of a run (`t_job4.sh`), but the idle time is spread thin: four GPU
 workers with 2 threads each instead of two with 4 gave 31.3 against 32.3 s median over 4 interleaved rounds, with
 26% more CPU time (`t_job5.sh`), inside the noise. The default stays at two workers.
+
+### Ninth session (2026-12-13): narrower phi re-check (change 13)
+
+Same command, change-12 build against new, two GPU workers (`tools/dev/c_job1.sh`):
+
+| | Change 12 | Change 13 |
+|---|---|---|
+| Double-single, 5 interleaved rounds | 31.3, 30.7, 31.1, 30.8, 30.8 s (median 30.8) | 27.8, 27.2, 27.6, 29.4, 28.6 s (median 27.8) |
+| Requests (double-single) | 315 (one run 323) | 305 (two runs 353, 329) |
+| FP64, one run each | 193.9 s | 195.5 s, same decisions, answer equal to 4.9e-16 |
+| Cube (`examples/cube.particle`, Dmax 5 um, 10%), one run each | 13.2 s | 12.5 s, answer equal to 2e-8 |
+
+10% less wall time at the median, faster in all 5 rounds. The rule fired in every double-single README run and
+in the cube run; phi 16 won the re-check in all ten README runs, old and new. In FP64 it did not fire (phi 8 was
+scored at the first depth, not ruled out), so that run checks that nothing else changed. Three new README runs
+repeat the old answer to 4e-8; two took another production path (two more rows grown at the lower levels, the
+control weights equal to 3e-6, as close as the old runs' among themselves) and differ by 2.5e-3 of M11, inside the
+5% target, still faster than any old run. On the small column col2_e10 the rule did not fire; its 9-12 s runs
+switch between two paths in old, new and switch-off runs alike.
 
 ### Production blocks (single worker requests copied from real runs, replayed)
 

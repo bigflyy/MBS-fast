@@ -215,3 +215,111 @@ interleaved (tools/dev/eval5.sh). Final code = job 8 (tools/dev/h_job8.sh).
   then differ on a busy machine; every choice still has to meet the same accuracy checks. This is the owner's
   call before the controller side is built (open question in the session's closing block).
 - Phi values that are not powers of two (explicit `--phi-points`, limits) skip the shared path.
+
+## Narrower phi re-check at the chosen depth (2026-12-13, plan 02 stage C)
+
+Owner's pick, 2026-12-13: "Cheaper phi re-check". Every accuracy check stays; a run may settle on another phi.
+
+### What the re-check costs now
+
+After the depth is chosen, `Calibrate(x, working=true)` re-chooses phi at that depth on the working theta grid
+(FullAutoAdaptive.inc about line 816, right after the first calibration in the same startup block). Candidates:
+previous, previous/2, previous*2 and minPhi; previous is scored first, so the score floor can skip the others'
+training. README column, gb build (runs t5_def_r1/r2, t3_new_r3), depth 10, 201 rows, candidates {1, 8, 16, 32}:
+
+| Step | Requests | Wall |
+|---|---|---|
+| Shared validation batch at phi 32 (scrambles 2-7) | 6 x ~1.0 s, 2 at a time | 3.0-3.1 s |
+| Timing pairs (scrambles 0, 1) phi 1 / 8 / 16 / 32 | 2 each: 0.22 / 0.28 / 0.55 / 1.07 s | 2.2-2.4 s |
+| Training phi 16, alone (sharing at phi 32 priced dearer) | 8 | 2.1-2.2 s |
+| Training phi 8, alone | 8 | 1.1-1.4 s |
+| phi 1 and phi 32: ruled out by the score floor, no training | 0 | 0 |
+
+About 8.5 s of a 31 s run. The first calibration (depth 6, 65 rows, all seven candidates) is about 5 s.
+
+### What the saved runs say (tools/dev/phi_recheck.py, 139 runs with a re-check in WSL ~/mbs/runs)
+
+- The re-check changed the winner in 17 of 139 runs: 32->16 nine times, 4->2 four (FP64), 64->32 three, 16->32
+  once. So it does useful work, and nearly always toward previous/2.
+- previous*2 was ruled out by the score floor at the first depth in 129 runs. At the re-check the floor ruled it
+  out again in 128; once (f10auto_nauto_r1) it was scored and won a near tie: 8 / 16 / 32 scored 5.9 / 6.2 / 5.9.
+- previous/2 is not safe to drop the same way: ruled out at the first depth twice, and once (h5_new_r1) it won the
+  re-check.
+- minPhi (1) is always scored at the first depth (it is the first candidate, so nothing can floor it there). At the
+  re-check the floor ruled it out in 133 of 139 runs and it never won; it costs only its timing pair (0.22 s).
+- Why previous*2 does not come back: doubling phi costs relatively more at the deeper depth. Price ratio
+  phi(2p)/phi(p) where both were scored at both depths (128 pairs, col5 and the droxtal): median 1.26 at the first
+  depth, 1.75 at the re-check depth, higher at the re-check in 115 of 128.
+- A safety net stays: during production the late phi rescue (FullAutoWorkingPhi.inc, TryWorkingPhi) can still
+  raise phi when the chosen rule is exceptionally noisy.
+
+### The rule (after the Codex design review)
+
+1. Drop previous*2 from the startup re-check when the calibration just before it ruled previous*2 out by the
+   score floor. Evidence, in memory only: every non-working Calibrate that ran with the score floor keeps the
+   candidates the floor ruled out (bound and incumbent), the chosen phi, mirror and controls. Any Calibrate
+   consumes it; a working Calibrate uses it only when its previous phi is that chosen phi and mirror and controls
+   are unchanged; the adaptive startup block clears it right after its re-check (also when the re-check is
+   skipped because the grid did not grow enough). So later re-calibrations (mirror failure in a round, cutoff
+   audit failure, analytic-control fallback) keep all four candidates. A restored adaptive checkpoint skips the
+   startup block and a depth promotion builds a new engine, so no file is needed. previous/2, previous and minPhi
+   stay.
+2. Safety net: the dropped rule is evaluated after all when the kept candidates give no resolved winner, or all
+   of them fail the analytic-mean screen (standalone validation and training, as the old non-shared path).
+3. A joined rosette's tiled phi path needs three candidates: the drop is skipped when it would turn that path off.
+4. Switch MBS_FULLAUTO_PHI_RECHECK_NARROW=0 restores the four candidates. Kept per run like the shared-phi switch:
+   receipt phi_recheck_narrow_v1.txt, default on for a new run with the score floor, off for a compatible resume
+   of an older run (no receipt), the variable itself out of the environment fingerprint, fingerprint line
+   `phi-recheck-narrow-v1` when on. The receipt is a plain file written during Init, before configuration.txt
+   can exist (as gpu_workers_auto_v1.txt), so no interruption leaves a run without it. Logged: `phi_recheck_candidates` (dropped rule and its evidence),
+   `phi_recheck_restored`; calibration.json gets `recheck_dropped_phi` and `recheck_dropped_phi_restored`.
+
+Codex review (gpt-6.2-astra high, saved C:\Users\User\.claude\tools\codex-review\data\reviews\20261213-070308-mbs-fast-fullauto.md),
+each finding checked against the code:
+
+- Held, fixed: the first draft's fingerprint line plus the raw variable in the environment fingerprint would have
+  refused compatible resumes of runs that already had the coherent planning receipt, and an explicit =1 vs the
+  default (now the receipt pattern above).
+- Held, fixed: with the startup re-check skipped, the evidence stayed in the engine and a later cutoff-failure
+  Calibrate could have narrowed its search (now cleared after the startup block).
+- Held for the method, not the numbers: tools/dev/phi_recheck.py paired the last first-type and last working
+  calibration and broke ties toward the smaller phi. Recounted from the controller's own calibration.json
+  snapshots (first startup re-check and the calibration right before it): the same 139 runs, 17 winner changes,
+  previous*2 floored first in 129 and back as winner once. The script now counts that way.
+- Taken as a risk, with rule 2 as the answer: the first depth's floor is no bound on the working grid's score;
+  a particle whose noise only shows on the denser grid could need previous*2. The data say 1 in 129, a tie; the
+  late phi rescue in production stays.
+- Taken: the training "riders" (draft rule 2) dropped. It saved about 1.2 s only when previous*2 survived the first
+  floor (about 7% of the saved runs), and riders that the floor screens later are paid for for nothing.
+- Taken: measure on another shape too (job c_job1: a cube from examples/cube.particle; the droxtal runs need
+  over 850 s on the laptop).
+
+Not taken: skipping the re-check (17 of 139 winners changed, mostly a noisy depth-6 pick of 32 corrected to 16);
+dropping minPhi without floor evidence (0.22 s, and no evidence at the first depth); cheaper pricing than 2 own
+timed requests (the owner's choice of 2026-12-11).
+
+### Expected gain (README column, previous phi 16)
+
+- Shared batch at phi 16 instead of 32 (6 x ~0.55 s instead of ~1.0 s: about -1.3 s), no phi-32 timing pair
+  (-1.07 s), and training 16 shared with 8 and 1 (the batch top is now 16, so SharedPhiTraining's existing price
+  test shares it: about -1.2 s). About -3.5 s of 31 s (11%). To be measured (plan 02 C3).
+
+### Measured (2026-12-13, tools/dev/c_job1.sh, change-12 build ~/mbs/gb against ~/mbs/gc)
+
+- README column, double-single, 5 interleaved rounds: median 30.8 -> 27.8 s, faster in all 5; the rule fired in
+  all 5 (32 dropped, training of 16 shared with 8 and 1); phi 16 won every re-check, old and new. Three new runs
+  repeat the old answer to 4e-8; two took another production path (2 more rows grown at the lower levels) and
+  differ by 2.5e-3 of M11, inside the target.
+- FP64 README: the rule did not fire (phi 8 scored at the first depth); same decisions, answer equal to 4.9e-16.
+- Cube (examples/cube.particle, Dmax 5 um, 10%): fired, 13.2 -> 12.5 s, answer equal to 2e-8.
+- col2_e10: did not fire; old, new and switch-off runs share the same two paths. CLI tests 271 pass; the
+  cutoff/staged probes pass.
+
+### Code review (Codex gpt-6.2-sol high, saved C:\Users\User\.claude\tools\codex-review\data\reviews\20261213-073323-mbs-fast-fullauto.md)
+
+- Held, fixed: the receipt was written after configuration.txt (Run), so an interrupted checkpointed run, or a
+  memory-storage run before its first export, could restart without it and be refused (or a compatible restart
+  infer the wrong setting). Now written during Init as a plain file. The shared-phi receipt
+  (phi_shared_request_v1.txt) has the same order; not changed here (noted in HANDOFF.md).
+- Rejected: "the late phi rescue covers only some poor choices" repeats the risk stated above.
+- Taken: the fallback that brings previous*2 back had never run; c_job2.sh forces it in a patched test build.
